@@ -67,6 +67,8 @@ namespace MEPTools
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_LinkElementWallHole", Text = "链接墙洞", ToolTip = "在链接模型上批量创建墙洞", CommandType = typeof(MEPTools.LinkElementWallHole.Command), PulldownGroup = "墙洞工具" },
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_WallHoleSettings", Text = "墙洞设置", ToolTip = "配置墙洞族、类型、标高、参数名等", CommandType = typeof(MEPTools.LinkElementWallHole.Cmd_WallHoleSettings), PulldownGroup = "墙洞工具" },
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_HoleCheck", Text = "墙洞体检", ToolTip = "只读检查选中墙洞：孔径偏小/偏大、MEP 出孔外、孔位偏移、参数与几何不符；结果列表 + 视图临时着色", CommandType = typeof(MEPTools.LinkElementWallHole.Cmd_HoleCheck), PulldownGroup = "墙洞工具" },
+                new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_LinkElementFloorHole", Text = "开地孔", ToolTip = "选择 LINK 中穿板的 MEP 与一面 LINK 楼板，批量创建地孔（多根 MEP 合并为一个洞口）", CommandType = typeof(MEPTools.LinkElementFloorHole.Command), PulldownGroup = "墙洞工具" },
+                new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_FloorHoleSettings", Text = "地孔设置", ToolTip = "配置地孔族、类型、标高、宽高深参数名、偏移与桥架附加高（独立于墙洞设置）", CommandType = typeof(MEPTools.LinkElementFloorHole.Cmd_FloorHoleSettings), PulldownGroup = "墙洞工具" },
                 
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_HideWorkset", Text = "仅隐藏当前工作集", ToolTip = "选择参考元素，将其所属工作集在当前视图中隐藏", CommandType = typeof(MEPTools.WorksetManager.CmdHideWorkset), PulldownGroup = "工作集管理" },
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_IsolateWorkset", Text = "仅显示当前工作集", ToolTip = "选择参考元素，在当前视图中仅显示其所属工作集", CommandType = typeof(MEPTools.WorksetManager.CmdIsolateWorkset), PulldownGroup = "工作集管理" },
