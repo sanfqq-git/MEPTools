@@ -56,6 +56,8 @@ namespace MEPTools
                 // 2. 标记与排版 (直接展示)
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_GroupTagByElevation", Text = "高度分组 TAG", ToolTip = "按高度分组打Tag并支持附加行", CommandType = typeof(MEPTools.MEPGroupTag.Command), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_GroupTagSettings", Text = "TAG排版设置", ToolTip = "设置排版行距、空行及附加行的Tag族", CommandType = typeof(MEPTools.MEPGroupTag.Cmd_TagGroupSettings), PulldownGroup = "标记与排版" },
+                new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_RiserTag", Text = "立管 TAG", ToolTip = "选中立管（风管/管道/桥架，自动判定垂直段并按类别+平面位置合并分段），点一个起点，从左到右生成带引线的立管 TAG 清单", CommandType = typeof(MEPTools.MEPGroupTag.RiserTagCmd), PulldownGroup = "标记与排版" },
+                new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_RiserTagSettings", Text = "立管TAG设置", ToolTip = "设置立管判定容差、行距、立管 Tag 族与是否写入立管编号", CommandType = typeof(MEPTools.MEPGroupTag.Cmd_RiserTagSettings), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_TagAlignLeft", Text = "标记左对齐并堆叠", ToolTip = "将选中的标记统一左对齐，并按当前上下顺序调整间距堆叠", CommandType = typeof(MEPTools.MEPTagAlignLeft.Command), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_TagAlignLeftOnly", Text = "标记仅左对齐", ToolTip = "仅将选中的标记左侧对齐，不改变其垂直位置", CommandType = typeof(MEPTools.MEPTagAlignLeft.CommandAlignLeftOnly), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_TagStackOnly", Text = "标记仅堆叠", ToolTip = "保持选中的标记现有相对顺序，统一调整上下堆叠间距", CommandType = typeof(MEPTools.MEPTagAlignLeft.CommandStackOnly), PulldownGroup = "标记与排版" },

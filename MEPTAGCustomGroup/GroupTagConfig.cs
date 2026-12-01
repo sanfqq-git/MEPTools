@@ -14,6 +14,7 @@ using Point = System.Drawing.Point;
 using Color = System.Drawing.Color;
 using Button = System.Windows.Forms.Button;
 using Label = System.Windows.Forms.Label;
+using GroupBox = System.Windows.Forms.GroupBox;
 using Size = System.Drawing.Size;
 using ComboBox = System.Windows.Forms.ComboBox;
 using TextBox = System.Windows.Forms.TextBox;
@@ -27,11 +28,73 @@ namespace MEPTools.MEPGroupTag
 {
     public class ExtraRowRule
     {
-        public string GroupIndex { get; set; } 
-        public string TagText { get; set; }    
-        public string DuctTagSymName { get; set; } 
-        public string PipeTagSymName { get; set; } 
-        public string CableTrayTagSymName { get; set; } 
+        public string GroupIndex { get; set; }
+        public string TagText { get; set; }
+        public string DuctTagSymName { get; set; }
+        public string PipeTagSymName { get; set; }
+        public string CableTrayTagSymName { get; set; }
+    }
+
+    /// <summary>
+    /// 平面方向行的一个变体（横排 / 竖排各一套）。
+    /// 只记三类别 Tag 族；不存文字（L TO R / T TO B 硬写在族类型里），不带引线，与立管方向行对齐。
+    /// </summary>
+    public class GroupDirectionVariant
+    {
+        public string DuctTagSymName { get; set; } = "";
+        public string PipeTagSymName { get; set; } = "";
+        public string CableTrayTagSymName { get; set; } = "";
+
+        /// <summary>三类别族全空 = 这个形态没配方向行</summary>
+        public bool IsEmpty
+        {
+            get
+            {
+                return string.IsNullOrWhiteSpace(DuctTagSymName)
+                    && string.IsNullOrWhiteSpace(PipeTagSymName)
+                    && string.IsNullOrWhiteSpace(CableTrayTagSymName);
+            }
+        }
+
+        /// <summary>取该类别的族名（空串表示回退该类别主行族）</summary>
+        public string ResolveTagName(BuiltInCategory cat)
+        {
+            string value = cat == BuiltInCategory.OST_DuctTags ? DuctTagSymName
+                         : cat == BuiltInCategory.OST_CableTrayTags ? CableTrayTagSymName
+                         : PipeTagSymName;
+            return string.IsNullOrWhiteSpace(value) ? "" : value.Trim();
+        }
+
+        /// <summary>日志用的简短描述：列出已配的类别与族名</summary>
+        public string Describe()
+        {
+            var parts = new List<string>();
+            if (!string.IsNullOrWhiteSpace(DuctTagSymName)) parts.Add($"DUCT={DuctTagSymName}");
+            if (!string.IsNullOrWhiteSpace(PipeTagSymName)) parts.Add($"PIPE={PipeTagSymName}");
+            if (!string.IsNullOrWhiteSpace(CableTrayTagSymName)) parts.Add($"TRAY={CableTrayTagSymName}");
+            return parts.Count == 0 ? "（未配）" : string.Join(" / ", parts);
+        }
+    }
+
+    /// <summary>
+    /// 方向行（横排 / 竖排二选一，图上只出一条）。
+    /// Multi = 横排（从左到右）；Single = 竖排（从上到下）。
+    /// </summary>
+    public class GroupDirectionRow
+    {
+        /// <summary>横排（从左到右）用的那一套</summary>
+        public GroupDirectionVariant Multi { get; set; } = new GroupDirectionVariant();
+
+        /// <summary>竖排（从上到下）用的那一套</summary>
+        public GroupDirectionVariant Single { get; set; } = new GroupDirectionVariant();
+
+        public bool IsEmpty => Multi.IsEmpty && Single.IsEmpty;
+
+        /// <summary>按清单形态取该用的那一套</summary>
+        public GroupDirectionVariant For(bool multiColumn)
+        {
+            return multiColumn ? Multi : Single;
+        }
     }
 
     /// <summary>
@@ -157,6 +220,12 @@ namespace MEPTools.MEPGroupTag
         public string MainPipeTagSymName { get; set; } = "";
         public string MainTrayTagSymName { get; set; } = "";
 
+        /// <summary>方向行（横排/竖排二选一），独立于附加行网格</summary>
+        public GroupDirectionRow DirectionRow { get; set; } = new GroupDirectionRow();
+
+        /// <summary>DirectionRow 是否来自新键 TagGroup.DirRules（或老配置已迁移过）</summary>
+        internal bool DirectionConfigured { get; set; }
+
         public List<ExtraRowRule> ExtraRules { get; set; } = new List<ExtraRowRule>();
 
         public static GroupTagConfig Load()
@@ -182,10 +251,10 @@ namespace MEPTools.MEPGroupTag
                     var parts = item.Split(';');
                     if (parts.Length >= 5)
                     {
-                        cfg.ExtraRules.Add(new ExtraRowRule 
-                        { 
-                            GroupIndex = parts[0], 
-                            TagText = parts[1], 
+                        cfg.ExtraRules.Add(new ExtraRowRule
+                        {
+                            GroupIndex = parts[0],
+                            TagText = parts[1],
                             DuctTagSymName = parts[2],
                             PipeTagSymName = parts[3],
                             CableTrayTagSymName = parts[4]
@@ -193,6 +262,18 @@ namespace MEPTools.MEPGroupTag
                     }
                 }
             }
+
+            // 方向行走独立新键 TagGroup.DirRules（6 段），有它就优先用
+            string dirStr = MEPConfig.GetString("TagGroup.DirRules", "");
+            if (!string.IsNullOrWhiteSpace(dirStr))
+            {
+                ParseDirection(dirStr, cfg.DirectionRow);
+                cfg.DirectionConfigured = true;
+            }
+
+            // 老配置把方向行（LR/TB）塞在 ExtraRules 里：迁移到独立方向行，然后从附加行表里剔掉
+            MergeLegacyDirectionRows(cfg);
+
             return cfg;
         }
 
@@ -206,10 +287,89 @@ namespace MEPTools.MEPGroupTag
             MEPConfig.SetValue("TagGroup.MainPipeTag", MainPipeTagSymName ?? "");
             MEPConfig.SetValue("TagGroup.MainTrayTag", MainTrayTagSymName ?? "");
 
+            MEPConfig.SetValue("TagGroup.DirRules", FormatDirection(DirectionRow));
+
             var ruleItems = ExtraRules.Select(r => $"{r.GroupIndex};{r.TagText};{r.DuctTagSymName};{r.PipeTagSymName};{r.CableTrayTagSymName}");
             MEPConfig.SetValue("TagGroup.ExtraRules", string.Join("|", ruleItems));
-            
+
             MEPConfig.Save();
+        }
+
+        /// <summary>解析方向行（6 段）：横排DUCT;横排PIPE;横排TRAY;竖排DUCT;竖排PIPE;竖排TRAY</summary>
+        internal static void ParseDirection(string text, GroupDirectionRow target)
+        {
+            if (target == null || string.IsNullOrWhiteSpace(text)) return;
+
+            string item = text.Split('|').FirstOrDefault(s => !string.IsNullOrWhiteSpace(s));
+            if (item == null) return;
+
+            string[] p = item.Split(';');
+            target.Multi.DuctTagSymName = PartAt(p, 0);
+            target.Multi.PipeTagSymName = PartAt(p, 1);
+            target.Multi.CableTrayTagSymName = PartAt(p, 2);
+            target.Single.DuctTagSymName = PartAt(p, 3);
+            target.Single.PipeTagSymName = PartAt(p, 4);
+            target.Single.CableTrayTagSymName = PartAt(p, 5);
+        }
+
+        private static string PartAt(string[] parts, int index)
+        {
+            return parts != null && index < parts.Length ? (parts[index] ?? "").Trim() : "";
+        }
+
+        internal static string FormatDirection(GroupDirectionRow d)
+        {
+            if (d == null) return "";
+            return $"{d.Multi.DuctTagSymName};{d.Multi.PipeTagSymName};{d.Multi.CableTrayTagSymName};" +
+                   $"{d.Single.DuctTagSymName};{d.Single.PipeTagSymName};{d.Single.CableTrayTagSymName}";
+        }
+
+        /// <summary>
+        /// 把老配置里塞在 ExtraRules 的两条方向行（LR=横排 / TB=竖排）搬到独立方向行，
+        /// 族原样搬过来，文字丢弃（文字硬写在族类型里）；搬完把这两行从附加行表里剔掉。
+        /// 已有新键 TagGroup.DirRules 时只剔不搬。
+        /// </summary>
+        private static void MergeLegacyDirectionRows(GroupTagConfig cfg)
+        {
+            try
+            {
+                var legacy = cfg.ExtraRules.Where(r => r.GroupIndex == "LR" || r.GroupIndex == "TB").ToList();
+                if (legacy.Count == 0) return;
+
+                cfg.ExtraRules.RemoveAll(r => r.GroupIndex == "LR" || r.GroupIndex == "TB");
+
+                if (cfg.DirectionConfigured)
+                {
+                    MEPLogger.Instance.AppendLine(
+                        $"[平面配置] 已有 TagGroup.DirRules，老附加行里的 {legacy.Count} 条方向行已忽略");
+                    return;
+                }
+
+                var desc = new List<string>();
+                foreach (ExtraRowRule r in legacy)
+                {
+                    bool isMulti = r.GroupIndex == "LR";
+                    GroupDirectionVariant v = isMulti ? cfg.DirectionRow.Multi : cfg.DirectionRow.Single;
+                    if (!v.IsEmpty) continue;
+
+                    v.DuctTagSymName = r.DuctTagSymName ?? "";
+                    v.PipeTagSymName = r.PipeTagSymName ?? "";
+                    v.CableTrayTagSymName = r.CableTrayTagSymName ?? "";
+                    desc.Add($"{(isMulti ? "横排" : "竖排")}=「{r.TagText}」");
+                }
+
+                if (desc.Count > 0)
+                {
+                    cfg.DirectionConfigured = true;
+                    MEPLogger.Instance.AppendLine(
+                        $"[平面配置] 已把 {legacy.Count} 条方向行合并成 1 组（{string.Join("，", desc)}）；" +
+                        "文字取自族类型，保存一次后写成新的 TagGroup.DirRules");
+                }
+            }
+            catch (Exception ex)
+            {
+                MEPLogger.Instance.LogException("[平面配置] 合并老方向行", ex);
+            }
         }
 
         public void SaveToFile(string path)
@@ -221,7 +381,8 @@ namespace MEPTools.MEPGroupTag
                 $"BlankLines={BlankLines}",
                 $"MainDuctTag={MainDuctTagSymName}",
                 $"MainPipeTag={MainPipeTagSymName}",
-                $"MainTrayTag={MainTrayTagSymName}"
+                $"MainTrayTag={MainTrayTagSymName}",
+                $"DirRules={FormatDirection(DirectionRow)}"
             };
             var ruleItems = ExtraRules.Select(r => $"{r.GroupIndex};{r.TagText};{r.DuctTagSymName};{r.PipeTagSymName};{r.CableTrayTagSymName}");
             lines.Add($"ExtraRules={string.Join("|", ruleItems)}");
@@ -247,6 +408,7 @@ namespace MEPTools.MEPGroupTag
                 else if (key == "MainDuctTag") cfg.MainDuctTagSymName = val;
                 else if (key == "MainPipeTag") cfg.MainPipeTagSymName = val;
                 else if (key == "MainTrayTag") cfg.MainTrayTagSymName = val;
+                else if (key == "DirRules") { ParseDirection(val, cfg.DirectionRow); cfg.DirectionConfigured = true; }
                 else if (key == "ExtraRules")
                 {
                     var items = val.Split(new[] { '|' }, StringSplitOptions.RemoveEmptyEntries);
@@ -255,10 +417,10 @@ namespace MEPTools.MEPGroupTag
                         var rParts = item.Split(';');
                         if (rParts.Length >= 5)
                         {
-                            cfg.ExtraRules.Add(new ExtraRowRule 
-                            { 
-                                GroupIndex = rParts[0], 
-                                TagText = rParts[1], 
+                            cfg.ExtraRules.Add(new ExtraRowRule
+                            {
+                                GroupIndex = rParts[0],
+                                TagText = rParts[1],
                                 DuctTagSymName = rParts[2],
                                 PipeTagSymName = rParts[3],
                                 CableTrayTagSymName = rParts[4]
@@ -267,6 +429,8 @@ namespace MEPTools.MEPGroupTag
                     }
                 }
             }
+            // 老导出文件把方向行塞在 ExtraRules 的 LR/TB 里：同样迁移到独立方向行
+            MergeLegacyDirectionRows(cfg);
             // 与 Load() 保持一致：组间空行允许为 0，仅拦截负值
             if (cfg.BlankLines < 0) cfg.BlankLines = 0;
             return cfg;
@@ -299,6 +463,8 @@ namespace MEPTools.MEPGroupTag
         private NumericUpDown nudTolerance, nudLineSpacing, nudBlankLines;
         private DataGridView dgvExtra;
         private TextBox txtMainDuct, txtMainPipe, txtMainTray;
+        private TextBox txtDirMultiDuct, txtDirMultiPipe, txtDirMultiTray;
+        private TextBox txtDirSingleDuct, txtDirSinglePipe, txtDirSingleTray;
         private Button btnOk, btnImport, btnExport, btnClear;
         private Button btnInsert, btnUp, btnDown, btnDeleteRow; // 👈 新增删除按钮
 
@@ -317,11 +483,11 @@ namespace MEPTools.MEPGroupTag
         private void InitializeUI()
         {
             this.Text = "高度分组 TAG - 规则设置";
-            this.ClientSize = new Size(950, 620); 
+            this.ClientSize = new Size(950, 720);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.Sizable;
             this.MaximizeBox = true;
-            this.MinimumSize = new Size(800, 450);
+            this.MinimumSize = new Size(800, 540);
             this.Font = new Font("Microsoft YaHei", 9F, FontStyle.Regular, GraphicsUnit.Point, 134);
 
             int y = 20, gap = 35;
@@ -368,6 +534,48 @@ namespace MEPTools.MEPGroupTag
             this.Controls.Add(lblMainHint);
             y += 26;
 
+            // ---------- 方向行：横排 / 竖排二选一，独立于附加行网格 ----------
+            var gbDir = new GroupBox
+            {
+                Text = "方向行（二选一，图上只出一条）",
+                Location = new Point(labelX, y),
+                Size = new Size(910, 104),
+                Anchor = AnchorStyles.Top | AnchorStyles.Left | AnchorStyles.Right
+            };
+
+            var lblDirMulti = new Label { Text = "横排时出：", Location = new Point(10, 27), AutoSize = true };
+            txtDirMultiDuct = new TextBox { Location = new Point(110, 24), Width = 220 };
+            txtDirMultiPipe = new TextBox { Location = new Point(340, 24), Width = 220 };
+            txtDirMultiTray = new TextBox { Location = new Point(570, 24), Width = 280 };
+            txtDirMultiDuct.DoubleClick += (s, e) => PickTagSymbol(txtDirMultiDuct, _ductTagsAll);
+            txtDirMultiPipe.DoubleClick += (s, e) => PickTagSymbol(txtDirMultiPipe, _pipeTagsAll);
+            txtDirMultiTray.DoubleClick += (s, e) => PickTagSymbol(txtDirMultiTray, _trayTagsAll);
+            gbDir.Controls.Add(lblDirMulti);
+            gbDir.Controls.Add(txtDirMultiDuct); gbDir.Controls.Add(txtDirMultiPipe); gbDir.Controls.Add(txtDirMultiTray);
+
+            var lblDirSingle = new Label { Text = "竖排时出：", Location = new Point(10, 56), AutoSize = true };
+            txtDirSingleDuct = new TextBox { Location = new Point(110, 53), Width = 220 };
+            txtDirSinglePipe = new TextBox { Location = new Point(340, 53), Width = 220 };
+            txtDirSingleTray = new TextBox { Location = new Point(570, 53), Width = 280 };
+            txtDirSingleDuct.DoubleClick += (s, e) => PickTagSymbol(txtDirSingleDuct, _ductTagsAll);
+            txtDirSinglePipe.DoubleClick += (s, e) => PickTagSymbol(txtDirSinglePipe, _pipeTagsAll);
+            txtDirSingleTray.DoubleClick += (s, e) => PickTagSymbol(txtDirSingleTray, _trayTagsAll);
+            gbDir.Controls.Add(lblDirSingle);
+            gbDir.Controls.Add(txtDirSingleDuct); gbDir.Controls.Add(txtDirSinglePipe); gbDir.Controls.Add(txtDirSingleTray);
+
+            var lblDirHint = new Label
+            {
+                Text = "横排=从左到右；竖排=从上到下。两块是同一行的两个备选，图上只出一条；文字在族类型里，换方向就是换族（留空则用该类别主行族，双击可搜索）。",
+                Location = new Point(10, 80),
+                Size = new Size(880, 20),
+                AutoSize = false,
+                ForeColor = Color.Gray
+            };
+            gbDir.Controls.Add(lblDirHint);
+
+            this.Controls.Add(gbDir);
+            y += 112;
+
             var lblExtra = new Label { Text = "组前/组后附加标签设定 (提示：双击右侧三个族列可弹出大窗口搜索):", Location = new Point(labelX, y), AutoSize = true, Font = new Font(this.Font, FontStyle.Bold), ForeColor = Color.DarkBlue };
             this.Controls.Add(lblExtra); y += 25;
 
@@ -390,9 +598,8 @@ namespace MEPTools.MEPGroupTag
             dgvExtra.DataError += (s, e) => { e.ThrowException = false; e.Cancel = true; };
             
             var colPosition = new DataGridViewComboBoxColumn { Name = "GroupIndex", HeaderText = "插入位置", FillWeight = 15, ValueType = typeof(string) };
-            var positions = new List<string> { 
+            var positions = new List<string> {
                 "每一组前", "每一组后",
-                "从左到右", "从上到下",
                 "第1组前", "第1组后", "第2组前", "第2组后", "第3组前", "第3组后", "第4组前", "第4组后", "第5组前", "第5组后",
                 "第6组前", "第6组后", "第7组前", "第7组后", "第8组前", "第8组后", "第9组前", "第9组后", "第10组前", "第10组后"
             };
@@ -593,6 +800,7 @@ namespace MEPTools.MEPGroupTag
             txtMainDuct.Text = _config.MainDuctTagSymName ?? "";
             txtMainPipe.Text = _config.MainPipeTagSymName ?? "";
             txtMainTray.Text = _config.MainTrayTagSymName ?? "";
+            FillDirectionBoxes();
 
             _ductTagsAll.Clear();
             _pipeTagsAll.Clear();
@@ -625,12 +833,49 @@ namespace MEPTools.MEPGroupTag
                 string displayPos = "";
                 if (rule.GroupIndex == "*") displayPos = "每一组前";
                 else if (rule.GroupIndex == "*After") displayPos = "每一组后";
-                else if (rule.GroupIndex == "LR") displayPos = "从左到右";
-                else if (rule.GroupIndex == "TB") displayPos = "从上到下";
                 else if (rule.GroupIndex.StartsWith("After_")) displayPos = $"第{rule.GroupIndex.Replace("After_", "")}组后";
                 else displayPos = $"第{rule.GroupIndex}组前";
 
                 int rowIdx = dgvExtra.Rows.Add(displayPos, rule.TagText, rule.DuctTagSymName, rule.PipeTagSymName, rule.CableTrayTagSymName);
+            }
+        }
+
+        // ---------- 方向行（横排 / 竖排 两个备选） ----------
+
+        private void FillDirectionBoxes()
+        {
+            GroupDirectionVariant m = _config.DirectionRow.Multi;
+            txtDirMultiDuct.Text = m.DuctTagSymName ?? "";
+            txtDirMultiPipe.Text = m.PipeTagSymName ?? "";
+            txtDirMultiTray.Text = m.CableTrayTagSymName ?? "";
+
+            GroupDirectionVariant s = _config.DirectionRow.Single;
+            txtDirSingleDuct.Text = s.DuctTagSymName ?? "";
+            txtDirSinglePipe.Text = s.PipeTagSymName ?? "";
+            txtDirSingleTray.Text = s.CableTrayTagSymName ?? "";
+        }
+
+        private void ReadDirectionFromUI()
+        {
+            GroupDirectionVariant m = _config.DirectionRow.Multi;
+            m.DuctTagSymName = (txtDirMultiDuct.Text ?? "").Trim();
+            m.PipeTagSymName = (txtDirMultiPipe.Text ?? "").Trim();
+            m.CableTrayTagSymName = (txtDirMultiTray.Text ?? "").Trim();
+
+            GroupDirectionVariant s = _config.DirectionRow.Single;
+            s.DuctTagSymName = (txtDirSingleDuct.Text ?? "").Trim();
+            s.PipeTagSymName = (txtDirSinglePipe.Text ?? "").Trim();
+            s.CableTrayTagSymName = (txtDirSingleTray.Text ?? "").Trim();
+        }
+
+        private void NormalizeDirectionNames(GroupDirectionRow dir, List<string> unmatched)
+        {
+            if (dir == null) return;
+            foreach (GroupDirectionVariant v in new[] { dir.Multi, dir.Single })
+            {
+                v.DuctTagSymName = CanonicalTagName(_ductTagsAll, v.DuctTagSymName, "方向行 DUCT", unmatched);
+                v.PipeTagSymName = CanonicalTagName(_pipeTagsAll, v.PipeTagSymName, "方向行 PIPE", unmatched);
+                v.CableTrayTagSymName = CanonicalTagName(_trayTagsAll, v.CableTrayTagSymName, "方向行 TRAY", unmatched);
             }
         }
 
@@ -645,6 +890,8 @@ namespace MEPTools.MEPGroupTag
                 txtMainDuct.Text = "";
                 txtMainPipe.Text = "";
                 txtMainTray.Text = "";
+                txtDirMultiDuct.Text = txtDirMultiPipe.Text = txtDirMultiTray.Text = "";
+                txtDirSingleDuct.Text = txtDirSinglePipe.Text = txtDirSingleTray.Text = "";
             }
         }
 
@@ -672,6 +919,14 @@ namespace MEPTools.MEPGroupTag
                             rule.CableTrayTagSymName = CanonicalTagName(_trayTagsAll, rule.CableTrayTagSymName, row + " · TRAY", unmatched);
                         }
 
+                        // 方向行：文件里带 DirRules（或由老 LR/TB 迁移过来）就整套替换；没有就保留当前填的内容
+                        NormalizeDirectionNames(newConfig.DirectionRow, unmatched);
+                        if (newConfig.DirectionConfigured)
+                        {
+                            _config.DirectionRow = newConfig.DirectionRow;
+                            _config.DirectionConfigured = true;
+                        }
+
                         _config.GroupToleranceMM = newConfig.GroupToleranceMM;
                         _config.LineSpacingMM = newConfig.LineSpacingMM;
                         _config.BlankLines = newConfig.BlankLines;
@@ -689,6 +944,7 @@ namespace MEPTools.MEPGroupTag
                         txtMainDuct.Text = _config.MainDuctTagSymName ?? "";
                         txtMainPipe.Text = _config.MainPipeTagSymName ?? "";
                         txtMainTray.Text = _config.MainTrayTagSymName ?? "";
+                        FillDirectionBoxes();
 
                         RefreshGrid();
                         InfoCenterTip.Show("配置导入成功，请点击【保存设置】生效。");
@@ -739,15 +995,16 @@ namespace MEPTools.MEPGroupTag
             _config.MainDuctTagSymName = txtMainDuct.Text.Trim();
             _config.MainPipeTagSymName = txtMainPipe.Text.Trim();
             _config.MainTrayTagSymName = txtMainTray.Text.Trim();
+            ReadDirectionFromUI();
 
             _config.ExtraRules.Clear();
             foreach (DataGridViewRow row in dgvExtra.Rows)
             {
                 if (row.IsNewRow) continue;
-                
+
                 string posStr = row.Cells["GroupIndex"].Value?.ToString()?.Trim() ?? "";
                 string gIdx = "";
-                
+
                 if (posStr.StartsWith("第") && posStr.Contains("组"))
                 {
                     string num = new string(posStr.Where(char.IsDigit).ToArray());
@@ -755,8 +1012,6 @@ namespace MEPTools.MEPGroupTag
                 }
                 else if (posStr == "每一组前") gIdx = "*";
                 else if (posStr == "每一组后") gIdx = "*After";
-                else if (posStr == "从左到右") gIdx = "LR";
-                else if (posStr == "从上到下") gIdx = "TB";
 
                 string tText = row.Cells["TagText"].Value?.ToString()?.Trim() ?? "";
                 string dSym = row.Cells["DuctTagSym"].Value?.ToString()?.Trim() ?? "";

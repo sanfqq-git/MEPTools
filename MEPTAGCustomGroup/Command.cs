@@ -154,15 +154,12 @@ namespace MEPTools.MEPGroupTag
 
                     // 方向特许行：全局只生成一次，置于所有组最前面（第一行），不是每组前都加。
                     // 方向取第一组（标高最高、排在最上面的组）的排序结果二选一：
-                    // 类A > 类B = 从左到右，否则从上到下；族仍按宿主元素类别从该行三列（DUCT/PIPE/TRAY）中取。
+                    // 类A > 类B = 横排（从左到右），否则竖排（从上到下）；族仍按宿主元素类别从该形态三列（DUCT/PIPE/TRAY）中取。
                     if (i == 0)
                     {
-                        string dirRuleKey = sortResult.ClassA > sortResult.ClassB ? "LR" : "TB";
-                        var dirRules = config.ExtraRules.Where(r => r.GroupIndex == dirRuleKey).ToList();
-                        foreach (var rule in dirRules)
-                        {
-                            TryCreateTagForRule(rule, group.Elements, selectedData, allTagSymbols, ductTagSym, pipeTagSym, trayTagSym, doc, activeView, basePickPt.X, ref currentY, lineSpacingFt);
-                        }
+                        bool multiColumn = sortResult.ClassA > sortResult.ClassB;
+                        TryCreateDirectionTag(config.DirectionRow, multiColumn, group.Elements, selectedData, allTagSymbols,
+                            ductTagSym, pipeTagSym, trayTagSym, doc, activeView, basePickPt.X, ref currentY, lineSpacingFt);
                     }
 
                     // 组前规则：单组时不插"第N组前"（含第1组前），仅保留"每一组前"通用规则；多组时行为不变。
@@ -520,6 +517,80 @@ namespace MEPTools.MEPGroupTag
 
             currentY -= lineSpacingFt;
             return true;
+        }
+
+        /// <summary>
+        /// 方向行：横排 / 竖排二选一，图上只出一条，固定在清单第一行。
+        /// 不写文字参数（L TO R / T TO B 在族类型里），不带引线；族留空回退该类别主行族。
+        /// </summary>
+        private void TryCreateDirectionTag(GroupDirectionRow dir, bool multiColumn, List<ElemInfo> groupElems, List<ElemInfo> selectedData,
+            Dictionary<string, FamilySymbol> allTagSymbols, FamilySymbol mainDuctSym, FamilySymbol mainPipeSym, FamilySymbol mainTraySym,
+            Document doc, View activeView, double baseX, ref double currentY, double lineSpacingFt)
+        {
+            if (dir == null || dir.IsEmpty) return;
+
+            GroupDirectionVariant variant = dir.For(multiColumn);
+            string shape = multiColumn ? "横排（从左到右）" : "竖排（从上到下）";
+            if (variant == null || variant.IsEmpty)
+            {
+                MEPLogger.Instance.AppendLine($"  [方向行] 本次为{shape}，但该形态三类别族都留空 → 跳过，图面不出方向行");
+                return;
+            }
+
+            Element hostElem = null;
+            FamilySymbol targetSym = null;
+
+            var ductHost = groupElems.FirstOrDefault(e => e.Elem is Duct);
+            if (ductHost != null)
+            {
+                hostElem = ductHost.Elem;
+                targetSym = ResolveRuleTagSymbol(allTagSymbols, variant.DuctTagSymName, mainDuctSym, BuiltInCategory.OST_DuctTags, "方向行");
+            }
+
+            if (hostElem == null || targetSym == null)
+            {
+                var pipeHost = groupElems.FirstOrDefault(e => e.Elem is Pipe);
+                if (pipeHost != null)
+                {
+                    hostElem = pipeHost.Elem;
+                    targetSym = ResolveRuleTagSymbol(allTagSymbols, variant.PipeTagSymName, mainPipeSym, BuiltInCategory.OST_PipeTags, "方向行");
+                }
+            }
+
+            if (hostElem == null || targetSym == null)
+            {
+                var trayHost = groupElems.FirstOrDefault(e => e.Elem is CableTray);
+                if (trayHost != null)
+                {
+                    hostElem = trayHost.Elem;
+                    targetSym = ResolveRuleTagSymbol(allTagSymbols, variant.CableTrayTagSymName, mainTraySym, BuiltInCategory.OST_CableTrayTags, "方向行");
+                }
+            }
+
+            if (hostElem == null || targetSym == null)
+            {
+                MEPLogger.Instance.AppendLine($"  [方向行] {shape} 跳过：未找到宿主或无可用 Tag 族");
+                return;
+            }
+
+            var refPair = selectedData.FirstOrDefault(d => d.Elem.Id == hostElem.Id);
+            if (refPair == null || refPair.Ref == null)
+            {
+                MEPLogger.Instance.AppendLine($"  [方向行] 跳过：宿主 {hostElem.GetType().Name} Id={hostElem.Id.IntegerValue} 无 Reference");
+                return;
+            }
+
+            if (!targetSym.IsActive) targetSym.Activate();
+            XYZ createPos = new XYZ(baseX, currentY, doc.ActiveView.GenLevel != null ? doc.ActiveView.GenLevel.Elevation : 0);
+            IndependentTag newTag = IndependentTag.Create(
+                doc, targetSym.Id, activeView.Id, refPair.Ref, false, TagOrientation.Horizontal, createPos);
+
+            _createdTagIds.Add(newTag.Id);
+            MEPLogger.Instance.AppendLine(
+                $"  [方向行] {shape} 宿主 {hostElem.GetType().Name} Id={hostElem.Id.IntegerValue} " +
+                $"→ 族 {targetSym.Family.Name}: {targetSym.Name} TagPos={FmtXYZ(createPos)}");
+
+            currentY -= lineSpacingFt;
         }
 
         private void CreateTag(FamilySymbol sym, Reference hostRef, string text, Document doc, View activeView, double x, double y)
