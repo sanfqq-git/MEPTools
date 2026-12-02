@@ -40,6 +40,16 @@ namespace MEPTools.LinkElementWallHole
         private const double MM_PER_FOOT = HoleCalc.MM_PER_FOOT;
         private const double EPS = HoleCalc.EPS;
 
+        // 上一次成功解析过的 MEP 缓存（仅本次 Revit 会话内有效，跨命令调用保留最后一组）。
+        // 仅新建流程在空选时复用；更新流程不读取。
+        // 缓存存 (链接实例Id, 链接内MEP Id) 整数对，不绑定拾取会话的 Reference native 句柄，避免跨命令失效。
+        private struct CachedMepRef
+        {
+            public ElementId LinkInstanceId;
+            public ElementId LinkedElementId;
+        }
+        private static List<CachedMepRef> _lastMepCache;
+
         private static void Log(string s) => MEPLogger.Instance.AppendLine(s);
         private static string FmtMm(double ft) => HoleCalc.FmtMm(ft);
         private static string Fmt(XYZ p) => HoleCalc.Fmt(p);
@@ -53,6 +63,8 @@ namespace MEPTools.LinkElementWallHole
             Document doc = uidoc.Document;
 
             MEPLogger.Instance.StartSession("链接墙洞创建/更新");
+
+            Log($"[诊断] Execute 进入，_lastMepCache = {(_lastMepCache == null ? "null" : _lastMepCache.Count.ToString())}");
 
             try
             {
@@ -106,13 +118,16 @@ namespace MEPTools.LinkElementWallHole
             if (!HoleBiz.ParsePipeReferences(doc, pipeRefs, out _, out var pipeElements, out var pipeTf))
                 throw new Exception("未选中任何有效的 MEP，或它们不在同一个链接中。");
 
+            // 成功解析后刷新缓存（供下次新建流程空选时复用）。
+            CacheLastPipeRefs(pipeRefs);
+
             var holeRefs = preSelectedHoles.Select(h => new Reference(h)).ToList();
             return UpdateExistingHoles(doc, holeRefs, pipeElements, pipeTf);
         }
 
         private Result RunCreateBranch(Document doc, UIDocument uidoc)
         {
-            IList<Reference> pipeRefs;
+            IList<Reference> pipeRefs = null;
             try
             {
                 using (var finisher = new SpaceKeyFinisher())
@@ -121,13 +136,32 @@ namespace MEPTools.LinkElementWallHole
                     pipeRefs = uidoc.Selection.PickObjects(
                         ObjectType.LinkedElement,
                         new LinkMEPSelectionFilter(doc),
-                        "【新建洞 - 步骤 1 / 2】\n请选择 1~N 个需要开洞的 MEP\n按空格结束");
+                        "【新建洞 - 步骤 1 / 2】\n请选择 1~N 个需要开洞的 MEP，或直接按空格沿用上一次的 MEP\n按空格结束");
                 }
             }
-            catch (OperationCanceledException) { throw new Exception("未选择任何 MEP，操作取消。"); }
+            catch (OperationCanceledException)
+            {
+                // 按空格/完成结束（含空选）→ 视为空选，交给下面的缓存复用逻辑；不在这里直接抛错。
+                pipeRefs = null;
+            }
 
-            if (!HoleBiz.ParsePipeReferences(doc, pipeRefs, out _, out var pipeElements, out var pipeTf))
-                throw new Exception("未选中任何有效的 MEP，或它们不在同一个链接中。");
+            List<Element> pipeElements;
+            Transform pipeTf;
+            if (pipeRefs != null && pipeRefs.Count > 0)
+            {
+                if (!HoleBiz.ParsePipeReferences(doc, pipeRefs, out _, out pipeElements, out pipeTf))
+                    throw new Exception("未选中任何有效的 MEP，或它们不在同一个链接中。");
+                CacheLastPipeRefs(pipeRefs);
+            }
+            else
+            {
+                // 空选：尝试沿用上一次缓存的 MEP。
+                if (!TryGetCachedPipes(doc, out pipeElements, out pipeTf))
+                    throw new Exception("未选中任何有效的 MEP，且无可复用的上一次记录，请重新选择。");
+
+                InfoCenterTip.Show($"沿用上一次的 {pipeElements.Count} 个 MEP。");
+                Log($"[Command] 空选 → 复用缓存 MEP {pipeElements.Count} 个。");
+            }
 
             Reference wallRef;
             try
@@ -144,6 +178,101 @@ namespace MEPTools.LinkElementWallHole
             catch (OperationCanceledException) { throw new Exception("未选择墙，操作取消。"); }
 
             return CreateNewHole(doc, uidoc, wallRef, pipeElements, pipeTf);
+        }
+
+        /// <summary>
+        /// 成功解析 MEP 后保存 (链接实例Id, 链接内MEP Id) 整数对，避免保存拾取会话绑定的 Reference 句柄。
+        /// </summary>
+        private static void CacheLastPipeRefs(IList<Reference> refs)
+        {
+            if (refs == null || refs.Count == 0) { _lastMepCache = null; Log("[诊断] CacheLastPipeRefs 入参为空，缓存置 null。"); return; }
+
+            Log($"[诊断] CacheLastPipeRefs 入参 refs={refs.Count} 条。");
+            var list = new List<CachedMepRef>(refs.Count);
+            int idx = 0;
+            foreach (Reference r in refs)
+            {
+                idx++;
+                if (r == null) { Log($"[诊断]   #{idx} Reference 为 null，跳过。"); continue; }
+
+                ElementId hid = null, lid = null;
+                try { hid = r.ElementId; lid = r.LinkedElementId; }
+                catch (Exception ex) { Log($"[诊断]   #{idx} 取 ElementId/LinkedElementId 抛异常：{ex.Message}，跳过。"); continue; }
+
+                string hidStr = hid == null ? "null" : hid.IntegerValue.ToString();
+                string lidStr = lid == null ? "null" : lid.IntegerValue.ToString();
+                bool hidInvalid = hid == null || hid == ElementId.InvalidElementId;
+                bool lidInvalid = lid == null || lid == ElementId.InvalidElementId;
+                Log($"[诊断]   #{idx} ElementId={hidStr} LinkedElementId={lidStr}" +
+                    (hidInvalid ? "（ElementId 无效）" : "") + (lidInvalid ? "（LinkedElementId 无效）" : ""));
+
+                if (hidInvalid) continue;
+                if (lidInvalid) continue;
+                list.Add(new CachedMepRef { LinkInstanceId = hid, LinkedElementId = lid });
+            }
+            _lastMepCache = list.Count > 0 ? list : null;
+            Log($"[诊断] CacheLastPipeRefs 完成，有效 {list.Count} 条，_lastMepCache = {(_lastMepCache == null ? "null" : _lastMepCache.Count.ToString())}。");
+        }
+
+        /// <summary>
+        /// 校验缓存并直接返回解析好的 MEP 元素列表与链接变换；任一失效则清空缓存返回 false。
+        /// 校验项：链接实例仍存在、链接文档已打开、LinkedElementId 对应元素仍是受支持 MEP、同属一个链接。
+        /// </summary>
+        private static bool TryGetCachedPipes(Document doc,
+            out List<Element> pipeElements, out Transform pipeTf)
+        {
+            pipeElements = null; pipeTf = null;
+            Log($"[诊断] TryGetCachedPipes 进入，缓存 = {(_lastMepCache == null ? "null" : _lastMepCache.Count.ToString())}");
+            var cache = _lastMepCache;
+            if (cache == null || cache.Count == 0) return false;
+
+            RevitLinkInstance linkInst = null;
+            Document linkDoc = null;
+
+            // 第一轮：逐对校验有效性。
+            foreach (CachedMepRef item in cache)
+            {
+                RevitLinkInstance inst = doc.GetElement(item.LinkInstanceId) as RevitLinkInstance;
+                if (inst == null) { InvalidateCache(); return false; }
+
+                if (linkInst == null)
+                {
+                    linkInst = inst;
+                    linkDoc = inst.GetLinkDocument();
+                    if (linkDoc == null) { InvalidateCache(); return false; }
+                }
+                else if (linkInst.Id != inst.Id)
+                {
+                    // 缓存内混入了不同链接，视为失效。
+                    InvalidateCache(); return false;
+                }
+
+                Element e = linkDoc.GetElement(item.LinkedElementId);
+                if (e == null || !HoleBiz.IsSupportedMep(e)) { InvalidateCache(); return false; }
+            }
+
+            // 第二轮：重新取出有效元素组。
+            var elems = new List<Element>(cache.Count);
+            foreach (CachedMepRef item in cache)
+            {
+                Element e = linkDoc.GetElement(item.LinkedElementId);
+                if (e != null && HoleBiz.IsSupportedMep(e)) elems.Add(e);
+            }
+
+            if (elems.Count == 0) { InvalidateCache(); return false; }
+
+            pipeElements = elems;
+            pipeTf = linkInst.GetTotalTransform();
+            return true;
+        }
+
+        private static void InvalidateCache()
+        {
+            if (_lastMepCache != null)
+            {
+                Log("[Command] 上一次 MEP 缓存已失效，需要重新选择。");
+                _lastMepCache = null;
+            }
         }
 
         private IList<Element> GetPreSelectedHoles(UIDocument uidoc)
