@@ -342,7 +342,7 @@ namespace MEPTools.LinkElementWallHole
                 double measW = u1 - u0, measH = z1 - z0, measD = depth;
                 double measCU = (u0 + u1) / 2.0, measCZ = (z0 + z1) / 2.0;
 
-                // 判定矩形：族参数优先（宽/高/深取 NDH_Width/Height/Depth），中心仍用实测矩形中心
+                // 判定矩形：族参数优先（宽/高/深取配置里的三个参数名），中心仍用实测矩形中心
                 // （族实例原点不一定落在孔洞中心，位置只能信几何）。
                 // 参数缺失时自动退回实测尺寸；两者不一致由下一步「参数与几何不符」报出来。
                 bool rectFromParams = measured && hasParams;

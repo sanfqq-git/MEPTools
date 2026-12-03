@@ -70,6 +70,9 @@ namespace MEPTools.LinkElementWallHole
             {
                 LoadConfig();
 
+                // 族 / 类型 / 三个参数名任一缺失都不再靠字面量硬撑，先让用户在设置界面里选一次。
+                EnsureConfigured(uidoc);
+
                 IList<Element> preSelectedHoles = GetPreSelectedHoles(uidoc);
                 if (preSelectedHoles.Count > 0)
                 {
@@ -370,7 +373,7 @@ namespace MEPTools.LinkElementWallHole
 
                 if (dialog.Show() == TaskDialogResult.Yes)
                 {
-                    using (var form = new WallHoleConfigForm(doc, this))
+                    using (var form = new WallHoleConfigForm(doc, this, uidoc))
                     {
                         if (form.ShowDialog() == DialogResult.OK)
                         {
@@ -386,12 +389,7 @@ namespace MEPTools.LinkElementWallHole
                 else throw new Exception($"未找到族：{FAMILY_NAME}。");
             }
 
-            Level level = new FilteredElementCollector(doc)
-                .OfClass(typeof(Level))
-                .Cast<Level>()
-                .FirstOrDefault(l => l.Name == LEVEL_NAME);
-            if (level == null)
-                throw new Exception($"未找到标高：{LEVEL_NAME}");
+            Level level = FindLevelFor(doc, insertPt.Z);
 
             using (Transaction tran = new Transaction(doc, "创建链接墙洞"))
             {
@@ -544,11 +542,109 @@ namespace MEPTools.LinkElementWallHole
         // ==========================================================
         // 配置读写
         // ==========================================================
+
+        /// <summary>族与类型是否都已配置且非空。</summary>
+        public bool HasFamily
+        {
+            get { return !string.IsNullOrWhiteSpace(FAMILY_NAME) && !string.IsNullOrWhiteSpace(SYMBOL_NAME); }
+        }
+
+        /// <summary>宽 / 高 / 深三个参数名是否都已配置。</summary>
+        public bool HasParamNames
+        {
+            get
+            {
+                return !string.IsNullOrWhiteSpace(PARAM_WIDTH_NAME)
+                    && !string.IsNullOrWhiteSpace(PARAM_HEIGHT_NAME)
+                    && !string.IsNullOrWhiteSpace(PARAM_DEPTH_NAME);
+            }
+        }
+
+        /// <summary>在本文档里按配置的族名 + 类型名找族类型；找不到返回 null。</summary>
+        public FamilySymbol FindSymbolInDoc(Document doc)
+        {
+            if (doc == null || !HasFamily) return null;
+
+            return new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(s => s.Family != null && s.Family.Name == FAMILY_NAME && s.Name == SYMBOL_NAME);
+        }
+
+        /// <summary>
+        /// 开孔前自检：族 / 类型 / 三个参数名任一缺失（或族在本文档里找不到）就先弹【墙洞设置】。
+        /// 不再用任何字面量兜底，缺配置就直接报错退出。
+        /// </summary>
+        private void EnsureConfigured(UIDocument uidoc)
+        {
+            Document doc = uidoc.Document;
+            FamilySymbol symbol = HasFamily ? FindSymbolInDoc(doc) : null;
+
+            if (symbol != null && HasParamNames) return;
+
+            string title = "墙洞族未就绪";
+            string instruction;
+            string content;
+
+            if (symbol == null)
+            {
+                instruction = HasFamily ? "当前项目未找到指定的墙洞族" : "尚未配置墙洞族 / 类型";
+                content = HasFamily
+                    ? $"配置族：{FAMILY_NAME} - {SYMBOL_NAME}\n\n是否立即打开【墙洞设置】重新选择族？"
+                    : "首次使用需要先指定：墙洞族、族类型、放置标高、宽/高/深参数名。\n\n是否立即打开【墙洞设置】？";
+            }
+            else
+            {
+                instruction = "墙洞的宽 / 高 / 深参数名未配置";
+                content = $"当前族：{FAMILY_NAME} - {SYMBOL_NAME}\n" +
+                          "请为该族指定 宽度（沿墙方向）/ 高度（竖直）/ 深度（墙厚）三个参数名。" +
+                          "\n\n是否立即打开【墙洞设置】？";
+            }
+
+            TaskDialog dialog = new TaskDialog(title);
+            dialog.MainInstruction = instruction;
+            dialog.MainContent = content;
+            dialog.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
+
+            if (dialog.Show() != TaskDialogResult.Yes)
+                throw new Exception("未配置可用的墙洞族或参数名，已退出。请先运行【墙洞设置】。");
+
+            if (!WallHoleSettingsFlow.Show(uidoc, this))
+                throw new Exception("用户取消了墙洞设置。");
+
+            if (FindSymbolInDoc(doc) == null)
+                throw new Exception($"设置完成，但仍然找不到选定的墙洞族：{FAMILY_NAME} - {SYMBOL_NAME}");
+            if (!HasParamNames)
+                throw new Exception("设置完成，但宽 / 高 / 深参数名仍不完整，已退出。");
+        }
+
+        /// <summary>
+        /// 取放置用的参照标高：配置了标高名就按名字找（找不到仍按原逻辑报错）；
+        /// 未配置（空）时取离插入点最近的标高，避免换项目后直接失效。
+        /// </summary>
+        private Level FindLevelFor(Document doc, double targetZ)
+        {
+            var levels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
+            if (levels.Count == 0) throw new Exception("当前项目中没有可用标高，无法放置墙洞族。");
+
+            if (!string.IsNullOrWhiteSpace(LEVEL_NAME))
+            {
+                Level lv = levels.FirstOrDefault(l => l.Name == LEVEL_NAME);
+                if (lv == null) throw new Exception($"未找到标高：{LEVEL_NAME}");
+                return lv;
+            }
+
+            Level nearest = levels.OrderBy(l => Math.Abs(l.Elevation - targetZ)).First();
+            Log($"[标高] 未配置标高名 → 取最近标高：{nearest.Name}（{FmtMm(nearest.Elevation)}）");
+            return nearest;
+        }
         public void LoadConfig()
         {
-            OFFSET_MM = 100.0; FAMILY_NAME = "REWallHole"; SYMBOL_NAME = "Rect CBWD for Wall";
-            LEVEL_NAME = "WCS 0.0"; CABLE_TRAY_EXTRA_HEIGHT_MM = 0.0;
-            PARAM_WIDTH_NAME = "NDH_Width"; PARAM_HEIGHT_NAME = "NDH_Height"; PARAM_DEPTH_NAME = "NDH_Depth";
+            OFFSET_MM = 100.0;
+            // 族 / 类型 / 标高 / 三个参数名一律不内置字面量：由【墙洞设置】从当前文档的实际族与标高里选
+            FAMILY_NAME = ""; SYMBOL_NAME = "";
+            LEVEL_NAME = ""; CABLE_TRAY_EXTRA_HEIGHT_MM = 0.0;
+            PARAM_WIDTH_NAME = ""; PARAM_HEIGHT_NAME = ""; PARAM_DEPTH_NAME = "";
             TARGET_CATEGORY_ID = (int)BuiltInCategory.OST_GenericModel; TARGET_CATEGORY_NAME = "OST_GenericModel";
             MATCH_TOLERANCE_MM = 300.0;
 
@@ -639,14 +735,92 @@ namespace MEPTools.LinkElementWallHole
     {
         public Result Execute(ExternalCommandData commandData, ref string message, ElementSet elements)
         {
-            Document doc = commandData.Application.ActiveUIDocument.Document;
+            UIDocument uidoc = commandData.Application.ActiveUIDocument;
             var mainCmd = new Command();
             mainCmd.LoadConfig();
-            using (var form = new WallHoleConfigForm(doc, mainCmd))
-            {
-                if (form.ShowDialog() == DialogResult.OK) InfoCenterTip.Show("配置已保存！");
-            }
+
+            if (WallHoleSettingsFlow.Show(uidoc, mainCmd))
+                InfoCenterTip.Show("配置已保存！");
+
             return Result.Succeeded;
+        }
+    }
+
+    // ================================================================
+    // 【1.5b】设置界面流程：支持“从模型选择已有墙洞”后带原内容重开窗体
+    // ================================================================
+    internal static class WallHoleSettingsFlow
+    {
+        /// <summary>
+        /// 打开【墙洞设置】。用户点“从模型选择”时窗体先关（模态下无法拾取），
+        /// 拾取完按所选实例回填族 / 类型 / 三个参数名，再带着已填内容重开。
+        /// 返回 true = 已保存；false = 用户取消。
+        /// </summary>
+        public static bool Show(UIDocument uidoc, Command cmd)
+        {
+            while (true)
+            {
+                DialogResult r;
+
+                using (var form = new WallHoleConfigForm(uidoc == null ? null : uidoc.Document, cmd, uidoc))
+                {
+                    r = form.ShowDialog();
+
+                    if (r == DialogResult.OK) return true;
+                    if (r != DialogResult.Retry) return false;      // 取消
+
+                    form.ApplyToCommand();                          // 已填内容先写回内存（不落盘）
+                }
+
+                FamilyInstance picked = PickHoleInstance(uidoc);
+                if (picked == null || picked.Symbol == null || picked.Symbol.Family == null)
+                    continue;                                       // 拾取被取消：原样重开
+
+                cmd.FAMILY_NAME = picked.Symbol.Family.Name;
+                cmd.SYMBOL_NAME = picked.Symbol.Name;
+
+                List<string> cands = HoleBiz.CollectInstanceLengthParams(
+                    uidoc.Document, cmd.FAMILY_NAME, cmd.SYMBOL_NAME);
+
+                string w, h, d;
+                HoleBiz.GuessParamNames(picked, cands, out w, out h, out d);
+
+                if (!string.IsNullOrWhiteSpace(w)) cmd.PARAM_WIDTH_NAME = w;
+                if (!string.IsNullOrWhiteSpace(h)) cmd.PARAM_HEIGHT_NAME = h;
+                if (!string.IsNullOrWhiteSpace(d)) cmd.PARAM_DEPTH_NAME = d;
+            }
+        }
+
+        private static FamilyInstance PickHoleInstance(UIDocument uidoc)
+        {
+            if (uidoc == null) return null;
+
+            try
+            {
+                Reference r = uidoc.Selection.PickObject(
+                    ObjectType.Element,
+                    new AnyFamilyInstanceFilter(uidoc.Document),
+                    "请点选一个已有的墙洞实例\n（用于识别它的族、类型与三个参数名）");
+
+                return r == null ? null : uidoc.Document.GetElement(r) as FamilyInstance;
+            }
+            catch (Exception) { return null; }      // 含 OperationCanceledException
+        }
+    }
+
+    /// <summary>只允许点选本文档（非链接）中的族实例。</summary>
+    internal class AnyFamilyInstanceFilter : ISelectionFilter
+    {
+        private readonly Document _doc;
+        public AnyFamilyInstanceFilter(Document doc) { _doc = doc; }
+
+        public bool AllowElement(Element elem) { return elem is FamilyInstance; }
+
+        public bool AllowReference(Reference reference, XYZ position)
+        {
+            if (reference == null || _doc == null) return false;
+            Element e = _doc.GetElement(reference.ElementId);
+            return e is FamilyInstance;
         }
     }
 
@@ -657,23 +831,30 @@ namespace MEPTools.LinkElementWallHole
     {
         private Document _doc;
         private Command _cmd;
+        private readonly UIDocument _uidoc;
 
         private NumericUpDown nudOffset, nudTrayExtra, nudTolerance;
         private System.Windows.Forms.ComboBox cmbFamily, cmbSymbol, cmbLevel, cmbCategory;
-        private System.Windows.Forms.TextBox txtParamWidth, txtParamHeight, txtParamDepth;
+        private System.Windows.Forms.ComboBox cmbParamWidth, cmbParamHeight, cmbParamDepth;
+        private Button btnPick;
+        private Label lblParamHint;
 
-        public WallHoleConfigForm(Document doc, Command cmd)
+        private List<string> _allLevels = new List<string>();
+        private bool _suppressLevelFilter;
+
+        public WallHoleConfigForm(Document doc, Command cmd, UIDocument uidoc = null)
         {
-            _doc = doc; _cmd = cmd;
+            _doc = doc; _cmd = cmd; _uidoc = uidoc;
             InitializeComponent();
             LoadRevitData();
             LoadConfigData();
+            RefreshParamCandidates();
         }
 
         private void InitializeComponent()
         {
             this.Text = "墙洞工具 - 参数设置";
-            this.Size = new System.Drawing.Size(440, 560);
+            this.Size = new System.Drawing.Size(440, 610);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false; this.MinimizeBox = false;
@@ -706,7 +887,9 @@ namespace MEPTools.LinkElementWallHole
             this.Controls.Add(cmbSymbol); y += gap;
 
             AddLabel("放置标高 (Level):", labelX, y);
-            cmbLevel = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList };
+            cmbLevel = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown };
+            cmbLevel.TextUpdate += CmbLevel_TextUpdate;
+            tip.SetToolTip(cmbLevel, "墙洞族的参照标高，取自当前文档。\n可直接输入关键字过滤（如输入 F1 只留含 F1 的标高）。\n留空时自动取离插入点最近的标高。");
             this.Controls.Add(cmbLevel); y += gap;
 
             AddLabel("目标类别 (Category):", labelX, y);
@@ -715,18 +898,33 @@ namespace MEPTools.LinkElementWallHole
             this.Controls.Add(cmbCategory); y += gap + 10;
 
             AddLabel("宽度参数名:", labelX, y);
-            txtParamWidth = new System.Windows.Forms.TextBox { Location = new System.Drawing.Point(inputX, y), Width = 230 };
-            tip.SetToolTip(txtParamWidth, "填写的参数名必须在选定的族中存在，\n且必须是长度(Length)类型的参数。");
-            this.Controls.Add(txtParamWidth); y += gap;
+            cmbParamWidth = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown };
+            tip.SetToolTip(cmbParamWidth, "墙洞族的宽度参数（= 沿墙方向）。\n下拉里只列该族已有实例上“可写、长度型、自定义”的实例参数；\n列表为空说明文档里还没有该族实例，可直接手工输入。");
+            this.Controls.Add(cmbParamWidth); y += gap;
 
             AddLabel("高度参数名:", labelX, y);
-            txtParamHeight = new System.Windows.Forms.TextBox { Location = new System.Drawing.Point(inputX, y), Width = 230 };
-            this.Controls.Add(txtParamHeight); y += gap;
+            cmbParamHeight = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown };
+            tip.SetToolTip(cmbParamHeight, "墙洞族的高度参数（= 竖直方向）。");
+            this.Controls.Add(cmbParamHeight); y += gap;
 
             AddLabel("深度参数名:", labelX, y);
-            txtParamDepth = new System.Windows.Forms.TextBox { Location = new System.Drawing.Point(inputX, y), Width = 230 };
-            tip.SetToolTip(txtParamDepth, "必须填写！如果填错或族里没有此参数，\n生成的洞口将没有厚度（表现为看不见或是一条白线）。");
-            this.Controls.Add(txtParamDepth); y += gap + 15;
+            cmbParamDepth = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown };
+            tip.SetToolTip(cmbParamDepth, "墙洞族的深度参数（= 墙厚方向）。\n必须填对！填错或族里没有此参数，生成的洞口将没有厚度（表现为看不见或是一条白线）。");
+            this.Controls.Add(cmbParamDepth); y += gap;
+
+            btnPick = new Button
+            {
+                Text = "从模型选择已有墙洞（自动识别族 / 类型 / 参数名）",
+                Location = new System.Drawing.Point(labelX, y),
+                Width = 380,
+                Height = 30
+            };
+            tip.SetToolTip(btnPick, "点选一个已有的墙洞实例，程序按它包围盒的 沿墙 / 竖直 / 墙厚 尺寸\n去匹配该实例上的长度型参数，回填三个参数名。");
+            btnPick.Click += BtnPick_Click;
+            this.Controls.Add(btnPick); y += 40;
+
+            lblParamHint = new Label { Text = "", Location = new System.Drawing.Point(labelX, y), AutoSize = true };
+            this.Controls.Add(lblParamHint); y += 26;
 
             var btnOK = new Button { Text = "保存并应用", Location = new System.Drawing.Point(80, y), Width = 100, Height = 32 };
             btnOK.Click += BtnOK_Click;
@@ -740,48 +938,204 @@ namespace MEPTools.LinkElementWallHole
 
         private void LoadRevitData()
         {
-            cmbLevel.DataSource = new FilteredElementCollector(_doc).OfClass(typeof(Level)).Cast<Level>().Select(l => l.Name).OrderBy(n => n).ToList();
-            cmbFamily.DataSource = new FilteredElementCollector(_doc).OfClass(typeof(Family)).Cast<Family>()
-                .Where(f => f.IsEditable && f.FamilyCategory != null).Select(f => f.Name).Distinct().OrderBy(n => n).ToList();
+            if (_doc == null) return;
+
+            _allLevels = new FilteredElementCollector(_doc).OfClass(typeof(Level)).Cast<Level>()
+                .Select(l => l.Name).Distinct().OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+
+            cmbLevel.BeginUpdate();
+            cmbLevel.Items.Clear();
+            foreach (string n in _allLevels) cmbLevel.Items.Add(n);
+            cmbLevel.EndUpdate();
+
+            List<string> families = new FilteredElementCollector(_doc).OfClass(typeof(Family)).Cast<Family>()
+                .Where(f => f.IsEditable && f.FamilyCategory != null)
+                .Select(f => f.Name).Distinct().OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+
+            cmbFamily.BeginUpdate();
+            cmbFamily.Items.Clear();
+            foreach (string n in families) cmbFamily.Items.Add(n);
+            cmbFamily.EndUpdate();
         }
 
         private void CmbFamily_SelectedIndexChanged(object sender, EventArgs e)
         {
-            string famName = cmbFamily.SelectedItem as string;
-            if (string.IsNullOrEmpty(famName)) return;
-            cmbSymbol.DataSource = new FilteredElementCollector(_doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>()
-                .Where(s => s.Family.Name == famName).Select(s => s.Name).OrderBy(n => n).ToList();
+            string famName = cmbFamily.Text;
+            if (string.IsNullOrWhiteSpace(famName)) return;
+
+            string keep = cmbSymbol.Text;
+
+            List<string> types = new FilteredElementCollector(_doc).OfClass(typeof(FamilySymbol)).Cast<FamilySymbol>()
+                .Where(s => s.Family != null && s.Family.Name == famName)
+                .Select(s => s.Name).Distinct().OrderBy(n => n, StringComparer.OrdinalIgnoreCase).ToList();
+
+            cmbSymbol.BeginUpdate();
+            cmbSymbol.Items.Clear();
+            foreach (string n in types) cmbSymbol.Items.Add(n);
+            cmbSymbol.EndUpdate();
+
+            int i = cmbSymbol.FindStringExact(keep);
+            if (i >= 0) cmbSymbol.SelectedIndex = i;
+            else if (cmbSymbol.Items.Count > 0) cmbSymbol.SelectedIndex = 0;
+
+            RefreshParamCandidates();
         }
 
         private void LoadConfigData()
         {
-            nudOffset.Value = (decimal)_cmd.OFFSET_MM;
-            nudTrayExtra.Value = (decimal)_cmd.CABLE_TRAY_EXTRA_HEIGHT_MM;
-            nudTolerance.Value = (decimal)_cmd.MATCH_TOLERANCE_MM;
-            
-            cmbFamily.Text = _cmd.FAMILY_NAME; cmbSymbol.Text = _cmd.SYMBOL_NAME;
-            cmbLevel.Text = _cmd.LEVEL_NAME; cmbCategory.Text = _cmd.TARGET_CATEGORY_NAME;
-            txtParamWidth.Text = _cmd.PARAM_WIDTH_NAME; txtParamHeight.Text = _cmd.PARAM_HEIGHT_NAME; txtParamDepth.Text = _cmd.PARAM_DEPTH_NAME;
+            nudOffset.Value = Clamp((decimal)_cmd.OFFSET_MM, nudOffset);
+            nudTrayExtra.Value = Clamp((decimal)_cmd.CABLE_TRAY_EXTRA_HEIGHT_MM, nudTrayExtra);
+            nudTolerance.Value = Clamp((decimal)_cmd.MATCH_TOLERANCE_MM, nudTolerance);
+
+            // 族 / 类型 / 类别：配置值即使当前文档里找不到也保留在下拉中，避免“一保存就被顶成别的值”
+            EnsureItem(cmbFamily, _cmd.FAMILY_NAME);
+            EnsureItem(cmbSymbol, _cmd.SYMBOL_NAME);            // 必须放在族之后：族变了会重建类型列表
+            EnsureItem(cmbCategory, _cmd.TARGET_CATEGORY_NAME);
+
+            // 标高 / 参数名：允许为空，空值含义见各自 tooltip
+            cmbLevel.Text = _cmd.LEVEL_NAME ?? "";
+            cmbParamWidth.Text = _cmd.PARAM_WIDTH_NAME ?? "";
+            cmbParamHeight.Text = _cmd.PARAM_HEIGHT_NAME ?? "";
+            cmbParamDepth.Text = _cmd.PARAM_DEPTH_NAME ?? "";
+        }
+
+        private static decimal Clamp(decimal v, NumericUpDown nud)
+        {
+            if (v < nud.Minimum) return nud.Minimum;
+            if (v > nud.Maximum) return nud.Maximum;
+            return v;
+        }
+
+        /// <summary>把界面值写回 Command（只写内存，不落盘）。点“从模型选择”和点“保存并应用”都走这里。</summary>
+        public void ApplyToCommand()
+        {
+            _cmd.OFFSET_MM = (double)nudOffset.Value;
+            _cmd.CABLE_TRAY_EXTRA_HEIGHT_MM = (double)nudTrayExtra.Value;
+            _cmd.MATCH_TOLERANCE_MM = (double)nudTolerance.Value;
+
+            _cmd.FAMILY_NAME = cmbFamily.Text; _cmd.SYMBOL_NAME = cmbSymbol.Text;
+            _cmd.LEVEL_NAME = cmbLevel.Text; _cmd.TARGET_CATEGORY_NAME = cmbCategory.Text;
+            if (Enum.TryParse<BuiltInCategory>(_cmd.TARGET_CATEGORY_NAME, true, out var bic)) _cmd.TARGET_CATEGORY_ID = (int)bic;
+
+            _cmd.PARAM_WIDTH_NAME = cmbParamWidth.Text.Trim();
+            _cmd.PARAM_HEIGHT_NAME = cmbParamHeight.Text.Trim();
+            _cmd.PARAM_DEPTH_NAME = cmbParamDepth.Text.Trim();
         }
 
         private void BtnOK_Click(object sender, EventArgs e)
         {
             if (string.IsNullOrWhiteSpace(cmbFamily.Text) || string.IsNullOrWhiteSpace(cmbSymbol.Text))
             { InfoCenterTip.Show("族和类型不能为空！"); return; }
-            if (string.IsNullOrWhiteSpace(txtParamWidth.Text) || string.IsNullOrWhiteSpace(txtParamHeight.Text) || string.IsNullOrWhiteSpace(txtParamDepth.Text))
-            { InfoCenterTip.Show("宽/高/深参数名不能为空！"); return; }
+            if (string.IsNullOrWhiteSpace(cmbParamWidth.Text) || string.IsNullOrWhiteSpace(cmbParamHeight.Text) || string.IsNullOrWhiteSpace(cmbParamDepth.Text))
+            { InfoCenterTip.Show("宽/高/深参数名不能为空！\n可点“从模型选择已有墙洞”自动识别，或从下拉里选。"); return; }
 
-            _cmd.OFFSET_MM = (double)nudOffset.Value;
-            _cmd.CABLE_TRAY_EXTRA_HEIGHT_MM = (double)nudTrayExtra.Value;
-            _cmd.MATCH_TOLERANCE_MM = (double)nudTolerance.Value;
-            _cmd.FAMILY_NAME = cmbFamily.Text; _cmd.SYMBOL_NAME = cmbSymbol.Text;
-            _cmd.LEVEL_NAME = cmbLevel.Text; _cmd.TARGET_CATEGORY_NAME = cmbCategory.Text;
-            if (Enum.TryParse<BuiltInCategory>(_cmd.TARGET_CATEGORY_NAME, true, out var bic)) _cmd.TARGET_CATEGORY_ID = (int)bic;
-            _cmd.PARAM_WIDTH_NAME = txtParamWidth.Text; _cmd.PARAM_HEIGHT_NAME = txtParamHeight.Text; _cmd.PARAM_DEPTH_NAME = txtParamDepth.Text;
+            if (cmbParamWidth.Text.Trim() == cmbParamHeight.Text.Trim()
+                || cmbParamWidth.Text.Trim() == cmbParamDepth.Text.Trim()
+                || cmbParamHeight.Text.Trim() == cmbParamDepth.Text.Trim())
+            { InfoCenterTip.Show("宽 / 高 / 深不能用同一个参数名！\n请分别指定三个不同的参数。"); return; }
 
+            ApplyToCommand();
             _cmd.SaveConfigToFile();
             this.DialogResult = DialogResult.OK;
             this.Close();
+        }
+
+        // ---------------- 从模型选择 / 参数名候选 / 标高过滤 ----------------
+
+        /// <summary>模态窗体里不能拾取：先关窗，由 WallHoleSettingsFlow 拾取后带原内容重开。</summary>
+        private void BtnPick_Click(object sender, EventArgs e)
+        {
+            if (_uidoc == null)
+            {
+                InfoCenterTip.Show("当前上下文不支持从模型拾取，请直接在族 / 类型下拉里选择。");
+                return;
+            }
+
+            this.DialogResult = DialogResult.Retry;
+            this.Close();
+        }
+
+        /// <summary>按当前族 / 类型重新扫描参数候选，并保留已经填好的文本。</summary>
+        private void RefreshParamCandidates()
+        {
+            List<string> names = HoleBiz.CollectInstanceLengthParams(_doc, cmbFamily.Text, cmbSymbol.Text);
+
+            FillCombo(cmbParamWidth, names, cmbParamWidth.Text);
+            FillCombo(cmbParamHeight, names, cmbParamHeight.Text);
+            FillCombo(cmbParamDepth, names, cmbParamDepth.Text);
+
+            if (lblParamHint == null) return;
+
+            if (string.IsNullOrWhiteSpace(cmbFamily.Text))
+            {
+                lblParamHint.Text = "请先选择墙洞族（或点下方按钮从模型识别）。";
+                lblParamHint.ForeColor = System.Drawing.Color.DimGray;
+                return;
+            }
+
+            if (names.Count == 0)
+            {
+                lblParamHint.Text = "文档里还没有该族的实例：参数下拉为空，可直接输入参数名。";
+                lblParamHint.ForeColor = System.Drawing.Color.Firebrick;
+            }
+            else
+            {
+                lblParamHint.Text = "参数候选 " + names.Count + " 个（取自该族已有实例的可写长度型参数）";
+                lblParamHint.ForeColor = System.Drawing.Color.DimGray;
+            }
+        }
+
+        private static void FillCombo(System.Windows.Forms.ComboBox cb, IList<string> items, string keepText)
+        {
+            if (cb == null) return;
+
+            cb.BeginUpdate();
+            cb.Items.Clear();
+            foreach (string s in items) cb.Items.Add(s);
+            cb.Text = keepText;      // DropDown 样式：已输入/已配置的值不会被清掉
+            cb.EndUpdate();
+        }
+
+        /// <summary>下拉里没有该值就先插入再选中（配置里有、当前文档暂时没有的情况）。</summary>
+        private static void EnsureItem(System.Windows.Forms.ComboBox cb, string value)
+        {
+            if (cb == null || string.IsNullOrWhiteSpace(value)) return;
+
+            int idx = cb.FindStringExact(value);
+            if (idx < 0)
+            {
+                cb.Items.Insert(0, value);
+                idx = 0;
+            }
+            cb.SelectedIndex = idx;
+        }
+
+        /// <summary>标高框输入即过滤：按“名称包含输入内容”筛选，清空则恢复全量。</summary>
+        private void CmbLevel_TextUpdate(object sender, EventArgs e)
+        {
+            if (_suppressLevelFilter) return;
+
+            string typed = cmbLevel.Text ?? "";
+
+            _suppressLevelFilter = true;
+            try
+            {
+                cmbLevel.BeginUpdate();
+                cmbLevel.Items.Clear();
+                foreach (string n in _allLevels)
+                {
+                    if (typed.Length == 0 || n.IndexOf(typed, StringComparison.OrdinalIgnoreCase) >= 0)
+                        cmbLevel.Items.Add(n);
+                }
+                cmbLevel.Text = typed;
+                cmbLevel.SelectionStart = typed.Length;
+                cmbLevel.SelectionLength = 0;
+                cmbLevel.EndUpdate();
+            }
+            finally
+            {
+                _suppressLevelFilter = false;
+            }
         }
     }
 
@@ -951,6 +1305,150 @@ namespace MEPTools.LinkElementWallHole
                 if (holeOutline.Intersects(kvp.Value, tol) || holeOutline.Contains((kvp.Value.MinimumPoint + kvp.Value.MaximumPoint) / 2, tol))
                     result.Add(kvp.Key);
             return result;
+        }
+
+        // ==========================================================
+        // 参数名识别：从当前文档里该族的已有实例读取，供【墙洞设置】下拉选择
+        // ==========================================================
+
+        /// <summary>
+        /// 收集该族在当前文档里所有已有实例的“自定义 + 长度型 + 可写”实例参数名（去重、排序）。
+        /// 只读扫描，不新建、不改模型；族还没放过实例时返回空表。
+        /// </summary>
+        public static List<string> CollectInstanceLengthParams(Document doc, string familyName, string symbolName)
+        {
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (doc == null || string.IsNullOrWhiteSpace(familyName)) return names;
+
+            IEnumerable<FamilyInstance> insts = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilyInstance))
+                .Cast<FamilyInstance>()
+                .Where(fi => fi.Symbol != null
+                          && fi.Symbol.Family != null
+                          && fi.Symbol.Family.Name == familyName
+                          && (string.IsNullOrWhiteSpace(symbolName) || fi.Symbol.Name == symbolName));
+
+            foreach (FamilyInstance fi in insts)
+            {
+                foreach (Parameter p in fi.Parameters)
+                {
+                    string n = TryGetInstanceLengthParamName(p);
+                    if (n != null && seen.Add(n)) names.Add(n);
+                }
+            }
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return names;
+        }
+
+        /// <summary>只认“自定义参数 + 长度型 + 非只读”；系统参数（Volume / Area / 标高偏移等）一律排除。</summary>
+        private static string TryGetInstanceLengthParamName(Parameter p)
+        {
+            if (p == null || p.StorageType != StorageType.Double || p.IsReadOnly) return null;
+
+            Definition def = p.Definition;
+            if (def == null) return null;
+
+            InternalDefinition idf = def as InternalDefinition;
+            if (idf != null && idf.BuiltInParameter != BuiltInParameter.INVALID) return null;   // 系统参数
+
+            string name = def.Name;
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+
+        /// <summary>
+        /// 从已有实例反推三个参数名（只作建议值，界面仍可改）：
+        /// 墙洞的 宽 = 沿墙方向、高 = 竖直、深 = 墙厚；
+        /// 拿实例包围盒这三个实测尺寸去候选参数里找数值相等（±1mm）的那个，
+        /// 竖直匹配不上时把剩下的那个归为深度。
+        /// </summary>
+        public static void GuessParamNames(FamilyInstance inst, IList<string> candidates,
+            out string widthName, out string heightName, out string depthName)
+        {
+            widthName = null;
+            heightName = null;
+            depthName = null;
+
+            if (inst == null || candidates == null || candidates.Count == 0) return;
+
+            BoundingBoxXYZ bb = inst.get_BoundingBox(null);
+            if (bb == null) return;
+
+            XYZ hand = inst.HandOrientation;
+            XYZ facing = inst.FacingOrientation;
+
+            XYZ uDir = (hand != null && Math.Abs(hand.Z) < 0.01 && hand.GetLength() > HoleCalc.EPS)
+                ? new XYZ(hand.X, hand.Y, 0).Normalize()
+                : XYZ.BasisX;
+            XYZ nDir = (facing != null && Math.Abs(facing.Z) < 0.01 && facing.GetLength() > HoleCalc.EPS)
+                ? new XYZ(facing.X, facing.Y, 0).Normalize()
+                : uDir.CrossProduct(XYZ.BasisZ).Normalize();
+
+            double sWall = ExtentAlong(bb, uDir);          // 沿墙方向
+            double sZ = bb.Max.Z - bb.Min.Z;               // 竖直
+            double sThk = ExtentAlong(bb, nDir);           // 墙厚方向
+
+            double tolFt = 1.0 / MM_PER_FOOT;              // 1mm
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            widthName = MatchParamByValue(inst, candidates, used, sWall, tolFt);
+            heightName = MatchParamByValue(inst, candidates, used, sZ, tolFt);
+            depthName = MatchParamByValue(inst, candidates, used, sThk, tolFt);
+
+            if (depthName == null)
+            {
+                foreach (string n in candidates)
+                {
+                    if (used.Contains(n)) continue;
+                    depthName = n;
+                    break;
+                }
+            }
+
+            Log($"[墙洞参数] 实例 {inst.Id.IntegerValue} 实测 沿墙={HoleCalc.FmtMm(sWall)} 竖直={HoleCalc.FmtMm(sZ)} 墙厚={HoleCalc.FmtMm(sThk)}" +
+                $" → 宽={widthName ?? "-"} 高={heightName ?? "-"} 深={depthName ?? "-"}");
+        }
+
+        private static string MatchParamByValue(FamilyInstance inst, IList<string> candidates,
+            HashSet<string> used, double target, double tolFt)
+        {
+            foreach (string n in candidates)
+            {
+                if (used.Contains(n)) continue;
+
+                Parameter p = inst.LookupParameter(n);
+                if (p == null || p.StorageType != StorageType.Double) continue;
+
+                double v;
+                try { v = p.AsDouble(); } catch { continue; }
+                if (Math.Abs(v - target) > tolFt) continue;
+
+                used.Add(n);
+                return n;
+            }
+            return null;
+        }
+
+        /// <summary>包围盒 8 个角点在某方向上的投影跨度。</summary>
+        private static double ExtentAlong(BoundingBoxXYZ bb, XYZ dir)
+        {
+            double min = double.MaxValue, max = double.MinValue;
+
+            for (int i = 0; i <= 1; i++)
+                for (int j = 0; j <= 1; j++)
+                    for (int k = 0; k <= 1; k++)
+                    {
+                        XYZ p = new XYZ(
+                            i == 0 ? bb.Min.X : bb.Max.X,
+                            j == 0 ? bb.Min.Y : bb.Max.Y,
+                            k == 0 ? bb.Min.Z : bb.Max.Z);
+                        double t = p.DotProduct(dir);
+                        if (t < min) min = t;
+                        if (t > max) max = t;
+                    }
+
+            return max - min;
         }
 
         public static bool SetParam(FamilyInstance inst, string name, double val)

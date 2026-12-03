@@ -47,15 +47,37 @@ namespace MEPTools.LinkElementFloorHole
         public static double OffsetMm = 100.0;
         public static string FamilyName = "";
         public static string SymbolName = "";
-        public static string LevelName = "WCS 0.0";
+        // 不再内置任何标高名：留空时由【地孔设置】从当前文档的标高里挑，找不到再回落“离板顶最近的标高”
+        public static string LevelName = "";
         public static double CableTrayExtraHeightMm = 0.0;
-        public static string ParamWidthName = "NDH_Width";
-        public static string ParamHeightName = "NDH_Height";
-        public static string ParamDepthName = "NDH_Depth";
+        // 三个参数名一律不内置字面量：由【地孔设置】从所选族的实际参数里选
+        public static string ParamWidthName = "";
+        public static string ParamHeightName = "";
+        public static string ParamDepthName = "";
         public static int TargetCategoryId = (int)BuiltInCategory.OST_GenericModel;
         public static string TargetCategoryName = "OST_GenericModel";
         public static double MatchToleranceMm = 300.0;
         public static string VerticalAlign = "middle";   // bottom / middle / top：孔在板厚方向的对齐方式（只挪位置，不改参数）
+
+        /// <summary>族与类型是否都已配置且非空。</summary>
+        public static bool HasFamily
+        {
+            get { return !string.IsNullOrWhiteSpace(FamilyName) && !string.IsNullOrWhiteSpace(SymbolName); }
+        }
+
+        /// <summary>宽 / 高 / 深三个参数名是否都已配置。</summary>
+        public static bool HasParamNames
+        {
+            get
+            {
+                return !string.IsNullOrWhiteSpace(ParamWidthName)
+                    && !string.IsNullOrWhiteSpace(ParamHeightName)
+                    && !string.IsNullOrWhiteSpace(ParamDepthName);
+            }
+        }
+
+        /// <summary>族、类型、三个参数名是否齐全；缺任何一项都要弹【地孔设置】，不允许用字面量兜底。</summary>
+        public static bool IsComplete { get { return HasFamily && HasParamNames; } }
 
         public static string ConfigFilePath
         {
@@ -72,11 +94,11 @@ namespace MEPTools.LinkElementFloorHole
             OffsetMm = 100.0;
             FamilyName = "";
             SymbolName = "";
-            LevelName = "WCS 0.0";
+            LevelName = "";
             CableTrayExtraHeightMm = 0.0;
-            ParamWidthName = "NDH_Width";
-            ParamHeightName = "NDH_Height";
-            ParamDepthName = "NDH_Depth";
+            ParamWidthName = "";
+            ParamHeightName = "";
+            ParamDepthName = "";
             TargetCategoryId = (int)BuiltInCategory.OST_GenericModel;
             TargetCategoryName = "OST_GenericModel";
             MatchToleranceMm = 300.0;
@@ -147,7 +169,7 @@ namespace MEPTools.LinkElementFloorHole
                     KSymbolName + "=" + (SymbolName ?? ""),
                     "# 放置标高名称（找不到时自动取离板顶最近的标高）",
                     KLevelName + "=" + (LevelName ?? ""),
-                    "# 桥架附加高(mm)：最高处为桥架时，向板顶上方额外增加的深度",
+                    "# 桥架附加高(mm)：最高处为桥架时，在平面内【桥架高度方向】两侧各外扩 extra/2（竖直深度恒等于板厚）",
                     KTrayExtraMm + "=" + CableTrayExtraHeightMm.ToString(CultureInfo.InvariantCulture),
                     "# 参数名完全按此写入，插件不做任何换算/换绑（宽、高的数值由插件算出的洞口尺寸写入）",
                     KParamWidth + "=" + (ParamWidthName ?? ""),
@@ -321,10 +343,10 @@ namespace MEPTools.LinkElementFloorHole
             }
             catch (OperationCanceledException) { throw new Exception("未选择楼板，操作取消。"); }
 
-            return CreateHole(doc, floorRef, meps, mepTf);
+            return CreateHole(doc, uidoc, floorRef, meps, mepTf);
         }
 
-        private static Result CreateHole(Document doc, Reference floorRef, List<Element> meps, Transform mepTf)
+        private static Result CreateHole(Document doc, UIDocument uidoc, Reference floorRef, List<Element> meps, Transform mepTf)
         {
             FloorCover cover = GetFloorCover(doc, floorRef);
             Log("[开地孔] 板顶=" + FmtMm(cover.TopZ) + "  板底=" + FmtMm(cover.BottomZ) + "  板厚=" + FmtMm(cover.Thickness));
@@ -366,12 +388,19 @@ namespace MEPTools.LinkElementFloorHole
             if (counted == 0 || minU > maxU || minV > maxV)
                 throw new Exception("选中的 MEP 都没有穿越该楼板（可能与楼板平行），未生成地孔。");
 
+            // 桥架附加高：只放宽平面内“桥架高度方向”的包络（截面 Height 那一侧），
+            // 竖直深度始终等于板厚，不再把附加高加到深度上。
+            bool tray = highest is CableTray;
+            double extraFt = tray ? FloorHoleConfig.CableTrayExtraHeightMm / MM : 0.0;
+
+            bool extraOnU = false;
+            if (extraFt > EPS)
+                ExpandTrayExtra(highest, mepTf, zRef, uDir, vDir, cover.Thickness, offFt, extraFt,
+                                ref minU, ref maxU, ref minV, ref maxV, out extraOnU);
+
             double width = (maxU - minU) + 2 * offFt;
             double height = (maxV - minV) + 2 * offFt;
             if (width <= EPS || height <= EPS) throw new Exception("计算出的洞口尺寸无效，未生成地孔。");
-
-            bool tray = highest is CableTray;
-            double extraFt = tray ? FloorHoleConfig.CableTrayExtraHeightMm / MM : 0.0;
 
             double cu = (minU + maxU) / 2.0;
             double cv = (minV + maxV) / 2.0;
@@ -387,13 +416,15 @@ namespace MEPTools.LinkElementFloorHole
             double thickness = topZ - botZ;
             if (thickness <= EPS) throw new Exception("洞口处板厚识别失败，未生成地孔。");
 
-            double depth = thickness + extraFt;
+            // 附加高只作用在平面（桥架高度方向），竖直深度就是该处真实板厚
+            double depth = thickness;
 
             Log("[开地孔] 结果 宽=" + FmtMm(width) + " 高=" + FmtMm(height) + " 深=" + FmtMm(depth) +
                 "  中心=" + Fmt(centerXY) + "  板顶=" + FmtMm(topZ) + " 桥架附加=" + FmtMm(extraFt) +
+                (extraFt > EPS ? "（平面" + (extraOnU ? "U" : "V") + "向，两侧各 " + FmtMm(extraFt / 2.0) + "）" : "") +
                 "  族=" + FloorHoleConfig.FamilyName + " : " + FloorHoleConfig.SymbolName);
 
-            FamilySymbol symbol = EnsureSymbol(doc);
+            FamilySymbol symbol = EnsureSymbol(uidoc);
             Level level = FindLevel(doc, topZ);
 
             XYZ insertPt = new XYZ(centerXY.X, centerXY.Y, botZ);
@@ -440,7 +471,7 @@ namespace MEPTools.LinkElementFloorHole
                     "  高(" + FloorHoleConfig.ParamHeightName + ")=" + ReadParamText(after, FloorHoleConfig.ParamHeightName) +
                     "  深(" + FloorHoleConfig.ParamDepthName + ")=" + ReadParamText(after, FloorHoleConfig.ParamDepthName));
 
-                PlaceOnSlab(doc, holeId, centerXY, botZ, depth, width, height, uDir, vDir);
+                PlaceOnSlab(doc, holeId, centerXY, botZ, thickness, depth, width, height, uDir, vDir);
 
                 tran.Commit();
             }
@@ -454,6 +485,9 @@ namespace MEPTools.LinkElementFloorHole
         // ============================================================
         public static Result RunUpdate(Document doc, UIDocument uidoc, IList<Element> preHoles)
         {
+            // 参数名是写参数的前提，缺了先让用户配好，不要带着空名字去扫描
+            EnsureParamNames(uidoc);
+
             IList<Reference> mepRefs;
             try
             {
@@ -533,6 +567,8 @@ namespace MEPTools.LinkElementFloorHole
 
                     double minU = double.MaxValue, maxU = double.MinValue;
                     double minV = double.MaxValue, maxV = double.MinValue;
+                    double highestZ = double.MinValue;
+                    Element highest = null;
                     int counted = 0;
 
                     foreach (Element mep in related)
@@ -546,10 +582,18 @@ namespace MEPTools.LinkElementFloorHole
                         if (aMaxU > maxU) maxU = aMaxU;
                         if (aMinV < minV) minV = aMinV;
                         if (aMaxV > maxV) maxV = aMaxV;
+                        if (maxZ > highestZ) { highestZ = maxZ; highest = mep; }
                         counted++;
                     }
 
                     if (counted == 0 || minU > maxU || minV > maxV) { skipped++; continue; }
+
+                    // 与新建流程同一条规则：桥架附加高只放宽平面“桥架高度方向”，竖直深度仍是板厚
+                    double extraFt = (highest is CableTray) ? FloorHoleConfig.CableTrayExtraHeightMm / MM : 0.0;
+                    bool extraOnU = false;
+                    if (extraFt > EPS)
+                        ExpandTrayExtra(highest, mepTf, zRef, uDir, vDir, thickness, offFt, extraFt,
+                                        ref minU, ref maxU, ref minV, ref maxV, out extraOnU);
 
                     double width = (maxU - minU) + 2 * offFt;
                     double height = (maxV - minV) + 2 * offFt;
@@ -567,7 +611,8 @@ namespace MEPTools.LinkElementFloorHole
                         ElementTransformUtils.MoveElement(doc, hole.Id, delta);
 
                     updated++;
-                    Log("[更新地孔] " + hole.Id.IntegerValue + " → 宽=" + FmtMm(width) + " 高=" + FmtMm(height));
+                    Log("[更新地孔] " + hole.Id.IntegerValue + " → 宽=" + FmtMm(width) + " 高=" + FmtMm(height) +
+                        (extraFt > EPS ? "  桥架附加=" + FmtMm(extraFt) + "（平面" + (extraOnU ? "U" : "V") + "向）" : ""));
                 }
 
                 tran.Commit();
@@ -816,11 +861,46 @@ namespace MEPTools.LinkElementFloorHole
         }
 
         /// <summary>
+        /// 桥架附加高：只放宽平面包络，竖直方向不参与。
+        /// 先单独求该桥架的平面包络，U / V 哪个方向的尺寸更接近截面 Height，就认定那是“桥架高度方向”，
+        /// 再在该方向两侧各外扩 extra/2 —— 洞口中心始终与桥架轴线重合。
+        /// 斜放桥架（U、V 都无法匹配 Height）时退回“取差值小的那一边”，不会扩大错方向的其他 MEP。
+        /// </summary>
+        private static void ExpandTrayExtra(
+            Element tray, Transform tf, double planeZ, XYZ uDir, XYZ vDir,
+            double thicknessFt, double offsetFt, double extraFt,
+            ref double minU, ref double maxU, ref double minV, ref double maxV, out bool onU)
+        {
+            onU = true;
+            if (extraFt <= EPS) return;
+
+            CableTray ct = tray as CableTray;
+            if (ct == null || ct.Height <= 0) return;
+
+            double aMinU, aMaxU, aMinV, aMaxV, dummyZ;
+            if (!TryGetPlanBoundary(tray, tf, planeZ, uDir, vDir, thicknessFt, offsetFt,
+                    out aMinU, out aMaxU, out aMinV, out aMaxV, out dummyZ))
+                return;
+
+            double du = aMaxU - aMinU;
+            double dv = aMaxV - aMinV;
+            double h = ct.Height;
+
+            onU = Math.Abs(du - h) <= Math.Abs(dv - h);
+
+            if (onU) { minU -= extraFt / 2.0; maxU += extraFt / 2.0; }
+            else { minV -= extraFt / 2.0; maxV += extraFt / 2.0; }
+
+            Log("[开地孔] 桥架附加高 " + FmtMm(extraFt) + " 加在平面" + (onU ? "U" : "V") +
+                "向（桥架宽 " + FmtMm(ct.Width) + "，高 " + FmtMm(h) + "，包络 U=" + FmtMm(du) + " V=" + FmtMm(dv) + "）");
+        }
+
+        /// <summary>
         /// 把实例放到楼板上：平面中心对齐洞口中心，高度方向按配置对齐（默认竖直居中于板厚）。
         /// 只挪位置，不改任何族参数、不做旋转。族的“宽/高/深”按用户配置原样写入，
         /// 竖直尺寸由族的参数定义决定；若该族的高度方向不是板厚方向，把配置里的“高/深”参数名互换即可。
         /// </summary>
-        private static void PlaceOnSlab(Document doc, ElementId holeId, XYZ centerXY, double bottomZ, double thickness,
+        private static void PlaceOnSlab(Document doc, ElementId holeId, XYZ centerXY, double bottomZ, double slabThickness, double depth,
                                         double uTarget, double vTarget, XYZ uDir, XYZ vDir)
         {
             try
@@ -837,8 +917,8 @@ namespace MEPTools.LinkElementFloorHole
                 double dz;
 
                 if (mode == "bottom") dz = bottomZ - bb.Min.Z;
-                else if (mode == "top") dz = (bottomZ + thickness) - bb.Max.Z;
-                else dz = (bottomZ + thickness / 2.0) - (bb.Min.Z + bb.Max.Z) / 2.0;
+                else if (mode == "top") dz = (bottomZ + slabThickness) - bb.Max.Z;
+                else dz = (bottomZ + slabThickness / 2.0) - (bb.Min.Z + bb.Max.Z) / 2.0;
 
                 XYZ curCenter = (bb.Min + bb.Max) * 0.5;
                 XYZ delta = new XYZ(centerXY.X - curCenter.X, centerXY.Y - curCenter.Y, dz);
@@ -861,17 +941,17 @@ namespace MEPTools.LinkElementFloorHole
                     Log("[开地孔] 实测 族=" + FloorHoleConfig.FamilyName + " : " + FloorHoleConfig.SymbolName +
                         "  平面U=" + FmtMm(su) + "（目标宽 " + FmtMm(uTarget) + "）" +
                         "  平面V=" + FmtMm(sv) + "（目标高 " + FmtMm(vTarget) + "）" +
-                        "  竖直=" + FmtMm(sz) + "（目标深/板厚 " + FmtMm(thickness) + "）");
+                        "  竖直=" + FmtMm(sz) + "（目标深/板厚 " + FmtMm(depth) + "）");
 
-                    if (Math.Abs(sz - thickness) > Math.Max(2.0 / MM, 0.02 * thickness))
+                    if (Math.Abs(sz - depth) > Math.Max(2.0 / MM, 0.02 * depth))
                     {
-                        Log("[开地孔] 提醒：族的竖直厚度不等于板厚（差 " + FmtMm(sz - thickness) +
+                        Log("[开地孔] 提醒：族的竖直厚度不等于深度参数值（差 " + FmtMm(sz - depth) +
                             "），位置已按楼板对齐，厚度请通过族的参数定义调整。");
                         LogParamSnapshot(fin);
                     }
 
                     Log("[开地孔] 装配 最终 Z 范围 " + FmtMm(fb.Min.Z) + " ~ " + FmtMm(fb.Max.Z) +
-                        "（板底 " + FmtMm(bottomZ) + "，板顶 " + FmtMm(bottomZ + thickness) + "，" +
+                        "（板底 " + FmtMm(bottomZ) + "，板顶 " + FmtMm(bottomZ + slabThickness) + "，" +
                         (mode == "bottom" ? "底对齐" : (mode == "top" ? "顶对齐" : "竖直居中")) + "）");
                 }
             }
@@ -959,38 +1039,187 @@ namespace MEPTools.LinkElementFloorHole
             return sb.Length == 0 ? "（无长度型参数）" : sb.ToString();
         }
 
-        private static FamilySymbol EnsureSymbol(Document doc)
+        /// <summary>
+        /// 取可用的地孔族类型；族 / 类型 / 三个参数名任一缺失都先弹【地孔设置】，不用任何字面量兜底。
+        /// </summary>
+        private static FamilySymbol EnsureSymbol(UIDocument uidoc)
         {
-            bool configured = !string.IsNullOrEmpty(FloorHoleConfig.FamilyName)
-                           && !string.IsNullOrEmpty(FloorHoleConfig.SymbolName);
+            Document doc = uidoc.Document;
 
-            FamilySymbol symbol = configured ? FindSymbol(doc) : null;
-            if (symbol != null) return symbol;
+            FamilySymbol symbol = FloorHoleConfig.HasFamily ? FindSymbol(doc) : null;
 
-            TaskDialog dialog = new TaskDialog("地孔族未就绪");
-            dialog.MainInstruction = configured
-                ? "当前项目未找到指定的地孔族"
-                : "尚未配置地孔族 / 类型";
-            dialog.MainContent = configured
-                ? "配置族：" + FloorHoleConfig.FamilyName + " - " + FloorHoleConfig.SymbolName +
-                  "\n\n是否立即打开设置界面重新选择族？"
-                : "首次使用需要先指定：地孔族、族类型、放置标高、宽/高/深参数名。\n\n是否立即打开【地孔设置】？";
+            bool familyOk = symbol != null;
+            bool paramOk = FloorHoleConfig.HasParamNames;
+            if (familyOk && paramOk) return symbol;
+
+            string title = "地孔族未就绪";
+            string instruction;
+            string content;
+
+            if (!familyOk)
+            {
+                instruction = FloorHoleConfig.HasFamily ? "当前项目未找到指定的地孔族" : "尚未配置地孔族 / 类型";
+                content = FloorHoleConfig.HasFamily
+                    ? "配置族：" + FloorHoleConfig.FamilyName + " - " + FloorHoleConfig.SymbolName +
+                      "\n\n是否立即打开【地孔设置】重新选择族？"
+                    : "首次使用需要先指定：地孔族、族类型、放置标高、宽/高/深参数名。\n\n是否立即打开【地孔设置】？";
+            }
+            else
+            {
+                instruction = "地孔的宽 / 高 / 深参数名未配置";
+                content = "当前族：" + FloorHoleConfig.FamilyName + " - " + FloorHoleConfig.SymbolName +
+                          "\n请为该族指定 宽度（平面U）/ 高度（平面V）/ 深度（板厚）三个参数名。" +
+                          "\n\n是否立即打开【地孔设置】？";
+            }
+
+            TaskDialog dialog = new TaskDialog(title);
+            dialog.MainInstruction = instruction;
+            dialog.MainContent = content;
             dialog.CommonButtons = TaskDialogCommonButtons.Yes | TaskDialogCommonButtons.No;
 
             if (dialog.Show() != TaskDialogResult.Yes)
-                throw new Exception("未配置可用的地孔族，已退出。请先运行【地孔设置】。");
+                throw new Exception("未配置可用的地孔族或参数名，已退出。请先运行【地孔设置】。");
 
-            using (var form = new FloorHoleConfigForm(doc))
-            {
-                if (form.ShowDialog() != System.Windows.Forms.DialogResult.OK)
-                    throw new Exception("用户取消了地孔设置。");
-            }
+            if (!FloorHoleSettingsFlow.Show(uidoc))
+                throw new Exception("用户取消了地孔设置。");
 
             symbol = FindSymbol(doc);
             if (symbol == null)
                 throw new Exception("设置完成，但仍然找不到选定的地孔族："
                     + FloorHoleConfig.FamilyName + " - " + FloorHoleConfig.SymbolName);
+            if (!FloorHoleConfig.HasParamNames)
+                throw new Exception("设置完成，但宽 / 高 / 深参数名仍不完整，已退出。");
             return symbol;
+        }
+
+        /// <summary>三个参数名缺失时先让用户补，补不齐就不往下走。</summary>
+        private static void EnsureParamNames(UIDocument uidoc)
+        {
+            if (FloorHoleConfig.HasParamNames) return;
+
+            if (!FloorHoleSettingsFlow.Show(uidoc))
+                throw new Exception("地孔的宽 / 高 / 深参数名未配置，已退出。请在【地孔设置】里选择族并指定三个参数名。");
+
+            if (!FloorHoleConfig.HasParamNames)
+                throw new Exception("地孔的宽 / 高 / 深参数名仍不完整，无法继续。");
+        }
+
+        // ============================================================
+        // 参数名识别：从当前文档里该族的已有实例读取，供【地孔设置】下拉选择
+        // ============================================================
+
+        /// <summary>
+        /// 收集该族在当前文档里所有已有实例的“自定义 + 长度型 + 可写”实例参数名（去重、排序）。
+        /// 只读扫描，不新建、不改模型；族还没放过实例时返回空表。
+        /// </summary>
+        public static List<string> CollectInstanceLengthParams(Document doc, string familyName, string symbolName)
+        {
+            var names = new List<string>();
+            var seen = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            if (doc == null || string.IsNullOrWhiteSpace(familyName)) return names;
+
+            IEnumerable<FamilyInstance> insts = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilyInstance))
+                .Cast<FamilyInstance>()
+                .Where(fi => fi.Symbol != null
+                          && fi.Symbol.Family != null
+                          && fi.Symbol.Family.Name == familyName
+                          && (string.IsNullOrWhiteSpace(symbolName) || fi.Symbol.Name == symbolName));
+
+            foreach (FamilyInstance fi in insts)
+            {
+                foreach (Parameter p in fi.Parameters)
+                {
+                    string n = TryGetInstanceLengthParamName(p);
+                    if (n != null && seen.Add(n)) names.Add(n);
+                }
+            }
+
+            names.Sort(StringComparer.OrdinalIgnoreCase);
+            return names;
+        }
+
+        /// <summary>只认“自定义参数 + 长度型 + 非只读”；系统参数（Volume / Area / 标高偏移等）一律排除。</summary>
+        private static string TryGetInstanceLengthParamName(Parameter p)
+        {
+            if (p == null || p.StorageType != StorageType.Double || p.IsReadOnly) return null;
+
+            Definition def = p.Definition;
+            if (def == null) return null;
+
+            InternalDefinition idf = def as InternalDefinition;
+            if (idf != null && idf.BuiltInParameter != BuiltInParameter.INVALID) return null;   // 系统参数
+
+            string name = def.Name;
+            return string.IsNullOrWhiteSpace(name) ? null : name;
+        }
+
+        /// <summary>
+        /// 从已有实例反推三个参数名（只作建议值，界面仍可改）：
+        /// 用实例包围盒的 平面U / 平面V / 竖直 三个实测尺寸，去候选参数里找数值相等（±1mm）的那个；
+        /// 竖直匹配不上（族的竖直不跟参数走）时，把剩下的那个归为深度。
+        /// </summary>
+        public static void GuessParamNames(FamilyInstance inst, IList<string> candidates,
+            out string widthName, out string heightName, out string depthName)
+        {
+            widthName = null;
+            heightName = null;
+            depthName = null;
+
+            if (inst == null || candidates == null || candidates.Count == 0) return;
+
+            BoundingBoxXYZ bb = inst.get_BoundingBox(null);
+            if (bb == null) return;
+
+            XYZ hand = inst.HandOrientation;
+            XYZ uDir = (Math.Abs(hand.Z) < 0.01 && hand.GetLength() > EPS)
+                ? new XYZ(hand.X, hand.Y, 0).Normalize()
+                : XYZ.BasisX;
+            XYZ vDir = uDir.CrossProduct(XYZ.BasisZ).Normalize();
+
+            double su, sv;
+            MeasureUV(bb, uDir, vDir, out su, out sv);
+            double sz = bb.Max.Z - bb.Min.Z;
+
+            double tolFt = 1.0 / MM;   // 1mm
+            var used = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            widthName = MatchParamByValue(inst, candidates, used, su, tolFt);
+            heightName = MatchParamByValue(inst, candidates, used, sv, tolFt);
+            depthName = MatchParamByValue(inst, candidates, used, sz, tolFt);
+
+            if (depthName == null)
+            {
+                foreach (string n in candidates)
+                {
+                    if (used.Contains(n)) continue;
+                    depthName = n;
+                    break;
+                }
+            }
+
+            Log("[地孔参数] 实例 " + inst.Id.IntegerValue + " 实测 U=" + FmtMm(su) + " V=" + FmtMm(sv) + " 竖直=" + FmtMm(sz) +
+                " → 宽=" + (widthName ?? "-") + " 高=" + (heightName ?? "-") + " 深=" + (depthName ?? "-"));
+        }
+
+        private static string MatchParamByValue(FamilyInstance inst, IList<string> candidates,
+            HashSet<string> used, double target, double tolFt)
+        {
+            foreach (string n in candidates)
+            {
+                if (used.Contains(n)) continue;
+
+                Parameter p = inst.LookupParameter(n);
+                if (p == null || p.StorageType != StorageType.Double) continue;
+
+                double v;
+                try { v = p.AsDouble(); } catch { continue; }
+                if (Math.Abs(v - target) > tolFt) continue;
+
+                used.Add(n);
+                return n;
+            }
+            return null;
         }
 
         /// <summary>日志用：MEP 类型与截面尺寸。</summary>
