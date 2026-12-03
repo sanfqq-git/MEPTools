@@ -54,8 +54,10 @@ namespace MEPTools.LinkElementFloorHole
         public static string ParamWidthName = "";
         public static string ParamHeightName = "";
         public static string ParamDepthName = "";
-        public static int TargetCategoryId = (int)BuiltInCategory.OST_GenericModel;
-        public static string TargetCategoryName = "OST_GenericModel";
+        // 目标类别不落盘：每次命令开始时按“当前文档里该族的 FamilySymbol.Category”实时派生，
+        // -1 表示未识别（族未载入 / 无类别），此时预选识别退化为只按族名匹配。
+        public static int TargetCategoryId = -1;
+        public static string TargetCategoryName = "";
         public static double MatchToleranceMm = 300.0;
         public static string VerticalAlign = "middle";   // bottom / middle / top：孔在板厚方向的对齐方式（只挪位置，不改参数）
 
@@ -99,8 +101,8 @@ namespace MEPTools.LinkElementFloorHole
             ParamWidthName = "";
             ParamHeightName = "";
             ParamDepthName = "";
-            TargetCategoryId = (int)BuiltInCategory.OST_GenericModel;
-            TargetCategoryName = "OST_GenericModel";
+            TargetCategoryId = -1;
+            TargetCategoryName = "";
             MatchToleranceMm = 300.0;
             VerticalAlign = "middle";
         }
@@ -128,16 +130,7 @@ namespace MEPTools.LinkElementFloorHole
             s = GetVal(file, KParamHeight); if (s != null && s.Trim().Length > 0) ParamHeightName = s.Trim();
             s = GetVal(file, KParamDepth); if (s != null && s.Trim().Length > 0) ParamDepthName = s.Trim();
 
-            s = GetVal(file, KCategoryName);
-            if (s != null)
-            {
-                BuiltInCategory bic;
-                if (Enum.TryParse<BuiltInCategory>(s.Trim(), true, out bic))
-                {
-                    TargetCategoryId = (int)bic;
-                    TargetCategoryName = bic.ToString();
-                }
-            }
+            // 类别不再从文件读：旧文件里的 FloorHole.CategoryName 一律忽略，运行时按族的 FamilySymbol.Category 派生
 
             s = GetVal(file, KMatchTolMm);
             if (s != null && double.TryParse(s, NumberStyles.Float, CultureInfo.InvariantCulture, out d) && d > 0) MatchToleranceMm = d;
@@ -175,8 +168,8 @@ namespace MEPTools.LinkElementFloorHole
                     KParamWidth + "=" + (ParamWidthName ?? ""),
                     KParamHeight + "=" + (ParamHeightName ?? ""),
                     KParamDepth + "=" + (ParamDepthName ?? ""),
-                    "# 目标类别（用于识别已有地孔，如 OST_GenericModel）",
-                    KCategoryName + "=" + (TargetCategoryName ?? ""),
+                    "# 目标类别已改为随族自动识别（symbol.Category），不再保存；识别结果显示在【地孔设置】里",
+                    "# 地孔族要求文档路径写在 MEPTools.config 的 HoleRequirement.DocPath，本文件不再保存路径",
                     "# 更新时地孔与 MEP 的空间关联范围(mm)",
                     KMatchTolMm + "=" + MatchToleranceMm.ToString(CultureInfo.InvariantCulture),
                     "# 孔在板厚方向的对齐：bottom=底面贴板底 / middle=竖直居中于板厚（推荐）/ top=顶面贴板顶",
@@ -197,20 +190,28 @@ namespace MEPTools.LinkElementFloorHole
                 MEPConfig.SetValue(KParamWidth, ParamWidthName ?? "");
                 MEPConfig.SetValue(KParamHeight, ParamHeightName ?? "");
                 MEPConfig.SetValue(KParamDepth, ParamDepthName ?? "");
-                MEPConfig.SetValue(KCategoryName, TargetCategoryName ?? "");
                 MEPConfig.SetValue(KMatchTolMm, MatchToleranceMm.ToString(CultureInfo.InvariantCulture));
                 MEPConfig.SetValue(KVerticalAlign, VerticalAlign ?? "middle");
+
+                // 清掉历史上镜像过的类别键，避免旧值长期残留在全局配置里
+                MEPConfig.Remove(KCategoryName);
+                MEPConfig.Remove("FloorHole.FamilyAxisMode");
+
                 MEPConfig.Save();
             }
             catch { }
         }
 
         // ---------- 内部 ----------
+        /// <summary>
+        /// 只读 config_floor.txt。不再回落到 MEPTools.config：
+        /// 否则删掉本文件里的键，插件仍会从全局配置把旧值读回来（例如 NDH_Width / WCS 0.0）。
+        /// </summary>
         private static string GetVal(Dictionary<string, string> file, string key)
         {
             string v;
             if (file != null && file.TryGetValue(key, out v) && !string.IsNullOrEmpty(v)) return v;
-            return MEPConfig.GetString(key, null);
+            return null;
         }
 
         private static Dictionary<string, string> ReadKeyValueFile(string path)
@@ -642,8 +643,10 @@ namespace MEPTools.LinkElementFloorHole
 
                 bool famOk = !string.IsNullOrEmpty(FloorHoleConfig.FamilyName)
                           && fi.Symbol.Family.Name == FloorHoleConfig.FamilyName;
-                bool catOk = fi.Category != null
-                          && fi.Category.Id.IntegerValue == FloorHoleConfig.TargetCategoryId;
+
+                // 类别未识别（族未载入 / 无类别）时退化为只按族名匹配，避免配置迁移后认不出已有地孔
+                bool catOk = FloorHoleConfig.TargetCategoryId <= 0
+                          || (fi.Category != null && fi.Category.Id.IntegerValue == FloorHoleConfig.TargetCategoryId);
 
                 if (famOk && catOk) holes.Add(fi);
             }
@@ -947,6 +950,7 @@ namespace MEPTools.LinkElementFloorHole
                     {
                         Log("[开地孔] 提醒：族的竖直厚度不等于深度参数值（差 " + FmtMm(sz - depth) +
                             "），位置已按楼板对齐，厚度请通过族的参数定义调整。");
+                        Log("[开地孔] 详见【族要求】第 1 节第 2 条（参数须为可写实例长度参数）与第 2 节（深度=竖直板厚）");
                         LogParamSnapshot(fin);
                     }
 
@@ -1240,6 +1244,35 @@ namespace MEPTools.LinkElementFloorHole
                 .FirstOrDefault(s => s.Family != null
                                   && s.Family.Name == FloorHoleConfig.FamilyName
                                   && s.Name == FloorHoleConfig.SymbolName);
+        }
+
+        /// <summary>
+        /// 目标类别不落盘：按当前文档里「配置的族 + 类型」实时派生。
+        /// 族未载入或类别为空 → 置为未识别（-1），预选识别退化为只按族名匹配。
+        /// </summary>
+        public static void ResolveTargetCategory(Document doc)
+        {
+            FloorHoleConfig.TargetCategoryId = -1;
+            FloorHoleConfig.TargetCategoryName = "";
+
+            if (doc == null || !FloorHoleConfig.HasFamily) return;
+
+            FamilySymbol s = FindSymbol(doc);
+            if (s == null)
+            {
+                Log("[类别] 族未载入当前文档 → 类别未识别：" + FloorHoleConfig.FamilyName + " : " + FloorHoleConfig.SymbolName);
+                return;
+            }
+
+            if (s.Category == null)
+            {
+                Log("[类别] 族没有类别（FamilyCategory 为空）→ 类别未识别：" + s.Family.Name);
+                return;
+            }
+
+            FloorHoleConfig.TargetCategoryId = s.Category.Id.IntegerValue;
+            FloorHoleConfig.TargetCategoryName = s.Category.Name;
+            Log("[类别] 由族派生 → " + s.Category.Name + "（" + s.Category.Id.IntegerValue + "）");
         }
 
         private static Level FindLevel(Document doc, double targetZ)

@@ -41,6 +41,9 @@ namespace MEPTools.LinkElementFloorHole
             {
                 FloorHoleConfig.Load();
 
+                // 类别不落盘：每次按当前文档里该族实时派生（族未载入则未识别，预选退化为只按族名匹配）
+                FloorHoleBiz.ResolveTargetCategory(doc);
+
                 var preHoles = FloorHoleBiz.GetPreSelectedHoles(uidoc);
                 if (preHoles.Count > 0)
                 {
@@ -89,6 +92,7 @@ namespace MEPTools.LinkElementFloorHole
             try
             {
                 FloorHoleConfig.Load();
+                FloorHoleBiz.ResolveTargetCategory(uidoc.Document);
 
                 if (FloorHoleSettingsFlow.Show(uidoc))
                     InfoCenterTip.Show("地孔配置已保存！");
@@ -111,8 +115,9 @@ namespace MEPTools.LinkElementFloorHole
     public class FloorHoleEditState
     {
         public decimal OffsetMm, TrayExtraMm, TolMm;
-        public string FamilyName, SymbolName, LevelName, CategoryName;
+        public string FamilyName, SymbolName, LevelName;
         public string ParamWidth, ParamHeight, ParamDepth;
+        public string DocPath;
     }
 
     internal static class FloorHoleSettingsFlow
@@ -204,10 +209,13 @@ namespace MEPTools.LinkElementFloorHole
         private readonly Document _doc;
 
         private NumericUpDown nudOffset, nudTrayExtra, nudTolerance;
-        private System.Windows.Forms.ComboBox cmbFamily, cmbSymbol, cmbLevel, cmbCategory;
+        private System.Windows.Forms.ComboBox cmbFamily, cmbSymbol, cmbLevel;
         private System.Windows.Forms.ComboBox cmbParamWidth, cmbParamHeight, cmbParamDepth;
+        private Label lblCategory;
         private Button btnPick;
         private Label lblParamHint;
+        private System.Windows.Forms.TextBox txtDocPath;
+        private Button btnDocBrowse, btnDocOpen;
 
         private List<string> _allLevels = new List<string>();
         private bool _suppressLevelFilter;
@@ -229,7 +237,7 @@ namespace MEPTools.LinkElementFloorHole
         private void InitializeComponent()
         {
             this.Text = "地孔工具 - 参数设置";
-            this.Size = new System.Drawing.Size(450, 600);
+            this.Size = new System.Drawing.Size(540, 640);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false;
@@ -268,11 +276,16 @@ namespace MEPTools.LinkElementFloorHole
             tip.SetToolTip(cmbLevel, "地孔族的参照标高，取自当前文档。\n可直接输入关键字过滤（如输入 F1 只留含 F1 的标高）。\n留空或找不到时，程序自动取离板顶最近的标高。");
             this.Controls.Add(cmbLevel); y += gap;
 
-            AddLabel("目标类别 (Category):", labelX, y);
-            cmbCategory = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = ComboBoxStyle.DropDownList };
-            cmbCategory.Items.AddRange(new object[] { "OST_GenericModel", "OST_Windows", "OST_Doors", "OST_MechanicalEquipment" });
-            tip.SetToolTip(cmbCategory, "用于识别“已有地孔”（预选即进入更新流程）。\n必须与地孔族所在类别一致，通常为 OST_GenericModel。");
-            this.Controls.Add(cmbCategory); y += gap;
+            AddLabel("目标类别（自动识别）:", labelX, y);
+            lblCategory = new Label
+            {
+                Text = "未识别",
+                Location = new System.Drawing.Point(inputX, y + 4),
+                AutoSize = true,
+                ForeColor = System.Drawing.Color.DimGray
+            };
+            tip.SetToolTip(lblCategory, "类别不再手工选择，也不再写进配置文件。\n保存时按所选族在当前文档里的 FamilyCategory 自动识别，\n用于预选已有地孔进入更新流程。");
+            this.Controls.Add(lblCategory); y += gap;
 
             AddLabel("宽度参数名:", labelX, y);
             cmbParamWidth = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = ComboBoxStyle.DropDown };
@@ -302,6 +315,20 @@ namespace MEPTools.LinkElementFloorHole
 
             lblParamHint = new Label { Text = "", Location = new System.Drawing.Point(labelX, y), AutoSize = true };
             this.Controls.Add(lblParamHint); y += 26;
+
+            AddLabel("族要求文档:", labelX, y);
+            txtDocPath = new System.Windows.Forms.TextBox { Location = new System.Drawing.Point(inputX, y), Width = 150 };
+            tip.SetToolTip(txtDocPath, "族要求说明文档（md）。留空则用插件目录下的 族要求.md。\n路径保存在 MEPTools.config 的 HoleRequirement.DocPath，地孔与墙洞共用一份。");
+            this.Controls.Add(txtDocPath);
+
+            btnDocBrowse = new Button { Text = "浏览", Location = new System.Drawing.Point(330, y - 1), Width = 60, Height = 24 };
+            btnDocBrowse.Click += BtnDocBrowse_Click;
+            this.Controls.Add(btnDocBrowse);
+
+            btnDocOpen = new Button { Text = "打开", Location = new System.Drawing.Point(395, y - 1), Width = 60, Height = 24 };
+            btnDocOpen.Click += BtnDocOpen_Click;
+            this.Controls.Add(btnDocOpen);
+            y += gap;
 
             var btnOK = new Button { Text = "保存并应用", Location = new System.Drawing.Point(85, y), Width = 100, Height = 32 };
             btnOK.Click += BtnOK_Click;
@@ -372,16 +399,17 @@ namespace MEPTools.LinkElementFloorHole
             nudTrayExtra.Value = Clamp((decimal)FloorHoleConfig.CableTrayExtraHeightMm, nudTrayExtra);
             nudTolerance.Value = Clamp((decimal)FloorHoleConfig.MatchToleranceMm, nudTolerance);
 
-            // 族 / 类型 / 类别：配置值即使当前文档里找不到也保留在下拉中，避免“一保存就被顶成别的值”
+            // 族 / 类型：配置值即使当前文档里找不到也保留在下拉中，避免“一保存就被顶成别的值”
             EnsureItem(cmbFamily, FloorHoleConfig.FamilyName);
             EnsureItem(cmbSymbol, FloorHoleConfig.SymbolName);      // 必须放在族之后：族变了会重建类型列表
-            EnsureItem(cmbCategory, FloorHoleConfig.TargetCategoryName);
 
             // 标高 / 参数名：允许为空，空值的含义见各自 tooltip
             cmbLevel.Text = FloorHoleConfig.LevelName ?? "";
             cmbParamWidth.Text = FloorHoleConfig.ParamWidthName ?? "";
             cmbParamHeight.Text = FloorHoleConfig.ParamHeightName ?? "";
             cmbParamDepth.Text = FloorHoleConfig.ParamDepthName ?? "";
+
+            txtDocPath.Text = HoleRequirementDoc.GetPath();
         }
 
         private static decimal Clamp(decimal v, NumericUpDown nud)
@@ -421,20 +449,51 @@ namespace MEPTools.LinkElementFloorHole
             FloorHoleConfig.FamilyName = cmbFamily.Text;
             FloorHoleConfig.SymbolName = cmbSymbol.Text;
             FloorHoleConfig.LevelName = cmbLevel.Text;
-            FloorHoleConfig.TargetCategoryName = cmbCategory.Text;
 
-            BuiltInCategory bic;
-            if (Enum.TryParse<BuiltInCategory>(FloorHoleConfig.TargetCategoryName, true, out bic))
-                FloorHoleConfig.TargetCategoryId = (int)bic;
+            // 保存前校验：族必须在本项目里，且必须带类别（FamilyCategory 不能为空）
+            FamilySymbol sym = FindSymbolInDoc();
+            if (sym == null)
+            {
+                InfoCenterTip.Show(
+                    "所选族 / 类型不在当前文档里，禁止保存。\n" +
+                    "请先在 Revit 里【载入族】，再回到本界面重新选择：\n" +
+                    FloorHoleConfig.FamilyName + " : " + FloorHoleConfig.SymbolName);
+                return;
+            }
+            if (sym.Category == null)
+            {
+                InfoCenterTip.Show("该族没有类别（FamilyCategory 为空），禁止保存。\n请先在族里设置族类别。");
+                return;
+            }
+
+            // 类别不落盘：只在本进程内记下识别结果，供预选已有地孔使用
+            FloorHoleConfig.TargetCategoryId = sym.Category.Id.IntegerValue;
+            FloorHoleConfig.TargetCategoryName = sym.Category.Name;
 
             FloorHoleConfig.ParamWidthName = cmbParamWidth.Text.Trim();
             FloorHoleConfig.ParamHeightName = cmbParamHeight.Text.Trim();
             FloorHoleConfig.ParamDepthName = cmbParamDepth.Text.Trim();
 
+            HoleRequirementDoc.SavePath(txtDocPath.Text);
             FloorHoleConfig.Save();
 
             this.DialogResult = DialogResult.OK;
             this.Close();
+        }
+
+        /// <summary>按当前族 + 类型在当前文档里取 FamilySymbol（保存校验与类别识别共用）。</summary>
+        private FamilySymbol FindSymbolInDoc()
+        {
+            if (_doc == null) return null;
+
+            string fam = (cmbFamily.Text ?? "").Trim();
+            string symName = (cmbSymbol.Text ?? "").Trim();
+            if (fam.Length == 0 || symName.Length == 0) return null;
+
+            return new FilteredElementCollector(_doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(s => s.Family != null && s.Family.Name == fam && s.Name == symName);
         }
 
         // ---------------- 从模型选择 / 参数名候选 / 标高过滤 ----------------
@@ -448,13 +507,14 @@ namespace MEPTools.LinkElementFloorHole
 
             EnsureItem(cmbFamily, s.FamilyName);
             EnsureItem(cmbSymbol, s.SymbolName);
-            EnsureItem(cmbCategory, s.CategoryName);
 
             cmbLevel.Text = s.LevelName ?? "";
 
             cmbParamWidth.Text = s.ParamWidth ?? "";
             cmbParamHeight.Text = s.ParamHeight ?? "";
             cmbParamDepth.Text = s.ParamDepth ?? "";
+
+            if (!string.IsNullOrWhiteSpace(s.DocPath)) txtDocPath.Text = s.DocPath;
         }
 
         /// <summary>把当前输入打包，交给命令层去拾取，再带回来重开窗体。</summary>
@@ -468,10 +528,10 @@ namespace MEPTools.LinkElementFloorHole
                 FamilyName = cmbFamily.Text,
                 SymbolName = cmbSymbol.Text,
                 LevelName = cmbLevel.Text,
-                CategoryName = cmbCategory.Text,
                 ParamWidth = cmbParamWidth.Text,
                 ParamHeight = cmbParamHeight.Text,
-                ParamDepth = cmbParamDepth.Text
+                ParamDepth = cmbParamDepth.Text,
+                DocPath = txtDocPath.Text
             };
         }
 
@@ -497,6 +557,8 @@ namespace MEPTools.LinkElementFloorHole
             FillCombo(cmbParamHeight, names, cmbParamHeight.Text);
             FillCombo(cmbParamDepth, names, cmbParamDepth.Text);
 
+            RefreshCategoryLabel();
+
             if (lblParamHint == null) return;
 
             if (string.IsNullOrWhiteSpace(cmbFamily.Text))
@@ -516,6 +578,51 @@ namespace MEPTools.LinkElementFloorHole
                 lblParamHint.Text = "参数候选 " + names.Count + " 个（取自该族已有实例的可写长度型参数）";
                 lblParamHint.ForeColor = System.Drawing.Color.DimGray;
             }
+        }
+
+        /// <summary>类别随族实时显示（不落盘，仅作识别依据与提示）。</summary>
+        private void RefreshCategoryLabel()
+        {
+            if (lblCategory == null) return;
+
+            FamilySymbol sym = FindSymbolInDoc();
+            if (sym == null)
+            {
+                lblCategory.Text = string.IsNullOrWhiteSpace(cmbFamily.Text)
+                    ? "未选择族"
+                    : "未识别（该族未载入当前文档）";
+                lblCategory.ForeColor = System.Drawing.Color.Firebrick;
+                return;
+            }
+
+            if (sym.Category == null)
+            {
+                lblCategory.Text = "该族没有类别，不可保存";
+                lblCategory.ForeColor = System.Drawing.Color.Firebrick;
+                return;
+            }
+
+            lblCategory.Text = sym.Category.Name;
+            lblCategory.ForeColor = System.Drawing.Color.DimGray;
+        }
+
+        private void BtnDocBrowse_Click(object sender, EventArgs e)
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择族要求文档（.md）";
+                dlg.Filter = "Markdown 文档|*.md|文本文件|*.txt|所有文件|*.*";
+                dlg.CheckFileExists = false;      // 允许指定一个还不存在的路径（打开时会自动生成）
+                dlg.FileName = txtDocPath.Text;
+
+                if (dlg.ShowDialog() == DialogResult.OK)
+                    txtDocPath.Text = dlg.FileName;
+            }
+        }
+
+        private void BtnDocOpen_Click(object sender, EventArgs e)
+        {
+            InfoCenterTip.Show(HoleRequirementDoc.Open(txtDocPath.Text));
         }
 
         private static void FillCombo(System.Windows.Forms.ComboBox cb, IList<string> items, string keepText)

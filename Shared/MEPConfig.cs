@@ -255,6 +255,18 @@ namespace MEPTools.Shared
             }
         }
 
+        /// <summary>删除一个键（用于清理已废弃配置项，避免旧值长期残留）。</summary>
+        public static bool Remove(string key)
+        {
+            EnsureLoaded();
+            if (string.IsNullOrEmpty(key)) return false;
+
+            lock (_lock)
+            {
+                return _values.Remove(key);
+            }
+        }
+
         public static bool Save()
         {
             EnsureLoaded();

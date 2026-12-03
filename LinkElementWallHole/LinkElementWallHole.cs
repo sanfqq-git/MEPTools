@@ -73,6 +73,9 @@ namespace MEPTools.LinkElementWallHole
                 // 族 / 类型 / 三个参数名任一缺失都不再靠字面量硬撑，先让用户在设置界面里选一次。
                 EnsureConfigured(uidoc);
 
+                // 类别不落盘：每次执行按当前文档里的族自动识别
+                ResolveTargetCategory(doc);
+
                 IList<Element> preSelectedHoles = GetPreSelectedHoles(uidoc);
                 if (preSelectedHoles.Count > 0)
                 {
@@ -285,12 +288,14 @@ namespace MEPTools.LinkElementWallHole
             foreach (ElementId id in uidoc.Selection.GetElementIds())
             {
                 Element elem = doc.GetElement(id);
-                if (elem is FamilyInstance fi &&
-                    fi.Symbol?.Family?.Name == FAMILY_NAME &&
-                    fi.Category?.Id.IntegerValue == TARGET_CATEGORY_ID)
-                {
-                    holes.Add(fi);
-                }
+                if (!(elem is FamilyInstance fi)) continue;
+
+                bool famOk = fi.Symbol?.Family?.Name == FAMILY_NAME;
+                // 类别未识别（族未载入 / 无类别）时退化为只按族名匹配，避免配置迁移后认不出已有墙洞
+                bool catOk = TARGET_CATEGORY_ID <= 0
+                          || (fi.Category != null && fi.Category.Id.IntegerValue == TARGET_CATEGORY_ID);
+
+                if (famOk && catOk) holes.Add(fi);
             }
             return holes;
         }
@@ -422,6 +427,22 @@ namespace MEPTools.LinkElementWallHole
                         $"高度参数 '{PARAM_HEIGHT_NAME}' 写入{(okHeight ? "成功" : "失败")}\n" +
                         $"深度参数 '{PARAM_DEPTH_NAME}' 写入{(okDepth ? "成功" : "失败")}\n" +
                         $"请打开面板设置确认参数名是否正确。");
+                }
+
+                // 【诊断】写参数之后，族实际生成的三向尺寸是多少（沿墙 / 竖直 / 墙厚）。只读，不影响流程。
+                doc.Regenerate();
+                FamilyInstance holeCheck = doc.GetElement(holeId) as FamilyInstance;
+                BoundingBoxXYZ hb = holeCheck == null ? null : holeCheck.get_BoundingBox(null);
+                if (hb != null)
+                {
+                    double sWall = HoleBiz.ExtentAlong(hb, wallDir);
+                    double sVert = hb.Max.Z - hb.Min.Z;
+                    double sThk = HoleBiz.ExtentAlong(hb, wallNormal);
+
+                    Log($"[开墙洞] 实测 族={FAMILY_NAME} : {SYMBOL_NAME}" +
+                        $"  沿墙={FmtMm(sWall)}（目标宽 {FmtMm(width)}）" +
+                        $"  竖直={FmtMm(sVert)}（目标高 {FmtMm(height)}）" +
+                        $"  墙厚={FmtMm(sThk)}（目标深 {FmtMm(depth)}）");
                 }
 
                 tran.Commit();
@@ -572,6 +593,33 @@ namespace MEPTools.LinkElementWallHole
         }
 
         /// <summary>
+        /// 运行期识别目标类别：按已配置的族 + 类型在当前文档里取 FamilySymbol，用它的 Category 回填。
+        /// 不再从配置文件读类别（换族 / 换项目不会残留旧类别）。识别不到时置 -1，预选识别退化为只按族名。
+        /// </summary>
+        public void ResolveTargetCategory(Document doc)
+        {
+            TARGET_CATEGORY_ID = -1;
+            TARGET_CATEGORY_NAME = "";
+
+            FamilySymbol symbol = FindSymbolInDoc(doc);
+            if (symbol == null)
+            {
+                Log($"[类别] 族 / 类型不在当前文档（{FAMILY_NAME} : {SYMBOL_NAME}）→ 类别未识别，预选墙洞只按族名匹配。");
+                return;
+            }
+
+            if (symbol.Category == null)
+            {
+                Log($"[类别] 族 {FAMILY_NAME} : {SYMBOL_NAME} 没有类别（FamilyCategory 为空）→ 类别未识别。");
+                return;
+            }
+
+            TARGET_CATEGORY_ID = symbol.Category.Id.IntegerValue;
+            TARGET_CATEGORY_NAME = symbol.Category.Name;
+            Log($"[类别] 按族自动识别：{TARGET_CATEGORY_NAME}（{TARGET_CATEGORY_ID}）");
+        }
+
+        /// <summary>
         /// 开孔前自检：族 / 类型 / 三个参数名任一缺失（或族在本文档里找不到）就先弹【墙洞设置】。
         /// 不再用任何字面量兜底，缺配置就直接报错退出。
         /// </summary>
@@ -619,22 +667,25 @@ namespace MEPTools.LinkElementWallHole
         }
 
         /// <summary>
-        /// 取放置用的参照标高：配置了标高名就按名字找（找不到仍按原逻辑报错）；
-        /// 未配置（空）时取离插入点最近的标高，避免换项目后直接失效。
+        /// 取放置用的参照标高：配置了标高名就按名字找，找不到（换项目后常见）回落取离插入点最近的标高；
+        /// 未配置（空）时同样取最近标高。
         /// </summary>
         private Level FindLevelFor(Document doc, double targetZ)
         {
             var levels = new FilteredElementCollector(doc).OfClass(typeof(Level)).Cast<Level>().ToList();
             if (levels.Count == 0) throw new Exception("当前项目中没有可用标高，无法放置墙洞族。");
 
+            Level nearest = levels.OrderBy(l => Math.Abs(l.Elevation - targetZ)).First();
+
             if (!string.IsNullOrWhiteSpace(LEVEL_NAME))
             {
                 Level lv = levels.FirstOrDefault(l => l.Name == LEVEL_NAME);
-                if (lv == null) throw new Exception($"未找到标高：{LEVEL_NAME}");
-                return lv;
+                if (lv != null) return lv;
+
+                Log($"[标高] 配置的标高名 “{LEVEL_NAME}” 在当前项目里找不到 → 回落最近标高：{nearest.Name}（{FmtMm(nearest.Elevation)}）");
+                return nearest;
             }
 
-            Level nearest = levels.OrderBy(l => Math.Abs(l.Elevation - targetZ)).First();
             Log($"[标高] 未配置标高名 → 取最近标高：{nearest.Name}（{FmtMm(nearest.Elevation)}）");
             return nearest;
         }
@@ -645,7 +696,8 @@ namespace MEPTools.LinkElementWallHole
             FAMILY_NAME = ""; SYMBOL_NAME = "";
             LEVEL_NAME = ""; CABLE_TRAY_EXTRA_HEIGHT_MM = 0.0;
             PARAM_WIDTH_NAME = ""; PARAM_HEIGHT_NAME = ""; PARAM_DEPTH_NAME = "";
-            TARGET_CATEGORY_ID = (int)BuiltInCategory.OST_GenericModel; TARGET_CATEGORY_NAME = "OST_GenericModel";
+            // 类别不再落盘：-1 表示未识别，运行期按所选族的 FamilySymbol.Category 派生
+            TARGET_CATEGORY_ID = -1; TARGET_CATEGORY_NAME = "";
             MATCH_TOLERANCE_MM = 300.0;
 
             try
@@ -667,10 +719,7 @@ namespace MEPTools.LinkElementWallHole
                         if (validLines.Count > 6 && !string.IsNullOrEmpty(validLines[6])) PARAM_HEIGHT_NAME = validLines[6];
                         if (validLines.Count > 7 && !string.IsNullOrEmpty(validLines[7])) PARAM_DEPTH_NAME = validLines[7];
 
-                        if (validLines.Count > 8 && Enum.TryParse<BuiltInCategory>(validLines[8], true, out var bic))
-                        {
-                            TARGET_CATEGORY_ID = (int)bic; TARGET_CATEGORY_NAME = bic.ToString();
-                        }
+                        // [8] 是历史遗留的类别行（现已不落盘，写入时留 “-” 占位），读取时忽略
 
                         if (validLines.Count > 9 && double.TryParse(validLines[9], out double tol) && tol > 0) MATCH_TOLERANCE_MM = tol;
                     }
@@ -687,10 +736,12 @@ namespace MEPTools.LinkElementWallHole
                 var lines = new List<string>
                 {
                     "# ============================================================",
-                    "# MEPTools - 链接墙洞创建/更新 配置文件",
+                    "# [1]四周偏移(mm) [2]族 [3]类型 [4]标高(留空=最近标高) [5]桥架附加高(mm)",
+                    "# [6]宽参数 [7]高参数 [8]深参数 [9]占位(类别已不落盘，写 -) [10]关联容差(mm)",
+                    "# 族要求文档路径在 MEPTools.config 的 HoleRequirement.DocPath，地孔与墙洞共用一份。",
                     "# ============================================================",
                     OFFSET_MM.ToString(), FAMILY_NAME, SYMBOL_NAME, LEVEL_NAME, CABLE_TRAY_EXTRA_HEIGHT_MM.ToString(),
-                    PARAM_WIDTH_NAME, PARAM_HEIGHT_NAME, PARAM_DEPTH_NAME, TARGET_CATEGORY_NAME, MATCH_TOLERANCE_MM.ToString()
+                    PARAM_WIDTH_NAME, PARAM_HEIGHT_NAME, PARAM_DEPTH_NAME, "-", MATCH_TOLERANCE_MM.ToString()
                 };
                 System.IO.File.WriteAllLines(path, lines);
             }
@@ -738,6 +789,7 @@ namespace MEPTools.LinkElementWallHole
             UIDocument uidoc = commandData.Application.ActiveUIDocument;
             var mainCmd = new Command();
             mainCmd.LoadConfig();
+            mainCmd.ResolveTargetCategory(uidoc == null ? null : uidoc.Document);
 
             if (WallHoleSettingsFlow.Show(uidoc, mainCmd))
                 InfoCenterTip.Show("配置已保存！");
@@ -834,10 +886,13 @@ namespace MEPTools.LinkElementWallHole
         private readonly UIDocument _uidoc;
 
         private NumericUpDown nudOffset, nudTrayExtra, nudTolerance;
-        private System.Windows.Forms.ComboBox cmbFamily, cmbSymbol, cmbLevel, cmbCategory;
+        private System.Windows.Forms.ComboBox cmbFamily, cmbSymbol, cmbLevel;
         private System.Windows.Forms.ComboBox cmbParamWidth, cmbParamHeight, cmbParamDepth;
         private Button btnPick;
         private Label lblParamHint;
+        private Label lblCategory;
+        private System.Windows.Forms.TextBox txtDocPath;
+        private Button btnDocBrowse, btnDocOpen;
 
         private List<string> _allLevels = new List<string>();
         private bool _suppressLevelFilter;
@@ -854,7 +909,7 @@ namespace MEPTools.LinkElementWallHole
         private void InitializeComponent()
         {
             this.Text = "墙洞工具 - 参数设置";
-            this.Size = new System.Drawing.Size(440, 610);
+            this.Size = new System.Drawing.Size(540, 660);
             this.StartPosition = FormStartPosition.CenterScreen;
             this.FormBorderStyle = FormBorderStyle.FixedDialog;
             this.MaximizeBox = false; this.MinimizeBox = false;
@@ -884,6 +939,7 @@ namespace MEPTools.LinkElementWallHole
 
             AddLabel("族类型 (Type):", labelX, y);
             cmbSymbol = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList };
+            cmbSymbol.SelectedIndexChanged += CmbSymbol_SelectedIndexChanged;
             this.Controls.Add(cmbSymbol); y += gap;
 
             AddLabel("放置标高 (Level):", labelX, y);
@@ -893,9 +949,15 @@ namespace MEPTools.LinkElementWallHole
             this.Controls.Add(cmbLevel); y += gap;
 
             AddLabel("目标类别 (Category):", labelX, y);
-            cmbCategory = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDownList };
-            cmbCategory.Items.AddRange(new object[] { "OST_GenericModel", "OST_Windows", "OST_Doors", "OST_MechanicalEquipment" });
-            this.Controls.Add(cmbCategory); y += gap + 10;
+            lblCategory = new Label
+            {
+                Text = "未识别",
+                Location = new System.Drawing.Point(inputX, y + 3),
+                AutoSize = true,
+                ForeColor = System.Drawing.Color.DimGray
+            };
+            tip.SetToolTip(lblCategory, "类别不手工填写、也不写入配置文件：\n按上面选中的族/类型自动读取它的族类别。\n用于预选识别已有墙洞，换族换项目都不会残留旧值。");
+            this.Controls.Add(lblCategory); y += gap + 10;
 
             AddLabel("宽度参数名:", labelX, y);
             cmbParamWidth = new System.Windows.Forms.ComboBox { Location = new System.Drawing.Point(inputX, y), Width = 230, DropDownStyle = System.Windows.Forms.ComboBoxStyle.DropDown };
@@ -925,6 +987,20 @@ namespace MEPTools.LinkElementWallHole
 
             lblParamHint = new Label { Text = "", Location = new System.Drawing.Point(labelX, y), AutoSize = true };
             this.Controls.Add(lblParamHint); y += 26;
+
+            // 族要求文档（与地孔共用同一份，路径存在 MEPTools.config）
+            AddLabel("族要求文档:", labelX, y);
+            txtDocPath = new System.Windows.Forms.TextBox { Location = new System.Drawing.Point(inputX, y), Width = 160 };
+            tip.SetToolTip(txtDocPath, "族要求说明文档（md）。留空则用插件目录下的 族要求.md。\n路径保存在 MEPTools.config 的 HoleRequirement.DocPath，地孔与墙洞共用一份。");
+            this.Controls.Add(txtDocPath);
+
+            btnDocBrowse = new Button { Text = "浏览", Location = new System.Drawing.Point(inputX + 170, y - 1), Width = 55, Height = 24 };
+            btnDocBrowse.Click += BtnDocBrowse_Click;
+            this.Controls.Add(btnDocBrowse);
+
+            btnDocOpen = new Button { Text = "打开", Location = new System.Drawing.Point(inputX + 230, y - 1), Width = 55, Height = 24 };
+            btnDocOpen.Click += BtnDocOpen_Click;
+            this.Controls.Add(btnDocOpen); y += 34;
 
             var btnOK = new Button { Text = "保存并应用", Location = new System.Drawing.Point(80, y), Width = 100, Height = 32 };
             btnOK.Click += BtnOK_Click;
@@ -981,22 +1057,28 @@ namespace MEPTools.LinkElementWallHole
             RefreshParamCandidates();
         }
 
+        private void CmbSymbol_SelectedIndexChanged(object sender, EventArgs e)
+        {
+            RefreshParamCandidates();
+        }
+
         private void LoadConfigData()
         {
             nudOffset.Value = Clamp((decimal)_cmd.OFFSET_MM, nudOffset);
             nudTrayExtra.Value = Clamp((decimal)_cmd.CABLE_TRAY_EXTRA_HEIGHT_MM, nudTrayExtra);
             nudTolerance.Value = Clamp((decimal)_cmd.MATCH_TOLERANCE_MM, nudTolerance);
 
-            // 族 / 类型 / 类别：配置值即使当前文档里找不到也保留在下拉中，避免“一保存就被顶成别的值”
+            // 族 / 类型：配置值即使当前文档里找不到也保留在下拉中，避免“一保存就被顶成别的值”
             EnsureItem(cmbFamily, _cmd.FAMILY_NAME);
             EnsureItem(cmbSymbol, _cmd.SYMBOL_NAME);            // 必须放在族之后：族变了会重建类型列表
-            EnsureItem(cmbCategory, _cmd.TARGET_CATEGORY_NAME);
 
             // 标高 / 参数名：允许为空，空值含义见各自 tooltip
             cmbLevel.Text = _cmd.LEVEL_NAME ?? "";
             cmbParamWidth.Text = _cmd.PARAM_WIDTH_NAME ?? "";
             cmbParamHeight.Text = _cmd.PARAM_HEIGHT_NAME ?? "";
             cmbParamDepth.Text = _cmd.PARAM_DEPTH_NAME ?? "";
+
+            txtDocPath.Text = MEPTools.Shared.HoleRequirementDoc.GetPath();
         }
 
         private static decimal Clamp(decimal v, NumericUpDown nud)
@@ -1014,8 +1096,8 @@ namespace MEPTools.LinkElementWallHole
             _cmd.MATCH_TOLERANCE_MM = (double)nudTolerance.Value;
 
             _cmd.FAMILY_NAME = cmbFamily.Text; _cmd.SYMBOL_NAME = cmbSymbol.Text;
-            _cmd.LEVEL_NAME = cmbLevel.Text; _cmd.TARGET_CATEGORY_NAME = cmbCategory.Text;
-            if (Enum.TryParse<BuiltInCategory>(_cmd.TARGET_CATEGORY_NAME, true, out var bic)) _cmd.TARGET_CATEGORY_ID = (int)bic;
+            _cmd.LEVEL_NAME = cmbLevel.Text;
+            // 类别不在这里写：由 Command.ResolveTargetCategory 按族识别
 
             _cmd.PARAM_WIDTH_NAME = cmbParamWidth.Text.Trim();
             _cmd.PARAM_HEIGHT_NAME = cmbParamHeight.Text.Trim();
@@ -1035,9 +1117,92 @@ namespace MEPTools.LinkElementWallHole
             { InfoCenterTip.Show("宽 / 高 / 深不能用同一个参数名！\n请分别指定三个不同的参数。"); return; }
 
             ApplyToCommand();
+
+            // 保存前校验：族必须在本项目里，且必须带类别（FamilyCategory 不能为空）
+            FamilySymbol sym = FindSymbolInDoc();
+            if (sym == null)
+            {
+                InfoCenterTip.Show(
+                    "所选族 / 类型不在当前文档里，禁止保存。\n" +
+                    "请先在 Revit 里【载入族】，再回到本界面重新选择：\n" +
+                    _cmd.FAMILY_NAME + " : " + _cmd.SYMBOL_NAME);
+                return;
+            }
+            if (sym.Category == null)
+            {
+                InfoCenterTip.Show("该族没有类别（FamilyCategory 为空），禁止保存。\n请先在族里设置族类别。");
+                return;
+            }
+
+            // 类别不落盘：只在本进程内记下识别结果，供预选已有墙洞使用
+            _cmd.TARGET_CATEGORY_ID = sym.Category.Id.IntegerValue;
+            _cmd.TARGET_CATEGORY_NAME = sym.Category.Name;
+
+            MEPTools.Shared.HoleRequirementDoc.SavePath(txtDocPath.Text);
+
             _cmd.SaveConfigToFile();
             this.DialogResult = DialogResult.OK;
             this.Close();
+        }
+
+        /// <summary>按当前族 + 类型在当前文档里取 FamilySymbol（保存校验与类别识别共用）。</summary>
+        private FamilySymbol FindSymbolInDoc()
+        {
+            if (_doc == null) return null;
+
+            string fam = (cmbFamily.Text ?? "").Trim();
+            string symName = (cmbSymbol.Text ?? "").Trim();
+            if (fam.Length == 0 || symName.Length == 0) return null;
+
+            return new FilteredElementCollector(_doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .FirstOrDefault(s => s.Family != null && s.Family.Name == fam && s.Name == symName);
+        }
+
+        /// <summary>类别随族实时显示（不落盘，仅作识别依据与提示）。</summary>
+        private void RefreshCategoryLabel()
+        {
+            if (lblCategory == null) return;
+
+            FamilySymbol sym = FindSymbolInDoc();
+            if (sym == null)
+            {
+                lblCategory.Text = string.IsNullOrWhiteSpace(cmbFamily.Text)
+                    ? "未选择族"
+                    : "未识别（该族未载入当前文档）";
+                lblCategory.ForeColor = System.Drawing.Color.Firebrick;
+                return;
+            }
+
+            if (sym.Category == null)
+            {
+                lblCategory.Text = "该族没有类别，不可保存";
+                lblCategory.ForeColor = System.Drawing.Color.Firebrick;
+                return;
+            }
+
+            lblCategory.Text = sym.Category.Name;
+            lblCategory.ForeColor = System.Drawing.Color.DimGray;
+        }
+
+        private void BtnDocBrowse_Click(object sender, EventArgs e)
+        {
+            using (var dlg = new OpenFileDialog())
+            {
+                dlg.Title = "选择族要求文档（.md）";
+                dlg.Filter = "Markdown 文档|*.md|文本文件|*.txt|所有文件|*.*";
+                dlg.CheckFileExists = false;      // 允许指定一个还不存在的路径（打开时会自动生成）
+                dlg.FileName = txtDocPath.Text;
+
+                if (dlg.ShowDialog() == DialogResult.OK)
+                    txtDocPath.Text = dlg.FileName;
+            }
+        }
+
+        private void BtnDocOpen_Click(object sender, EventArgs e)
+        {
+            InfoCenterTip.Show(MEPTools.Shared.HoleRequirementDoc.Open(txtDocPath.Text));
         }
 
         // ---------------- 从模型选择 / 参数名候选 / 标高过滤 ----------------
@@ -1063,6 +1228,8 @@ namespace MEPTools.LinkElementWallHole
             FillCombo(cmbParamWidth, names, cmbParamWidth.Text);
             FillCombo(cmbParamHeight, names, cmbParamHeight.Text);
             FillCombo(cmbParamDepth, names, cmbParamDepth.Text);
+
+            RefreshCategoryLabel();
 
             if (lblParamHint == null) return;
 
@@ -1431,7 +1598,7 @@ namespace MEPTools.LinkElementWallHole
         }
 
         /// <summary>包围盒 8 个角点在某方向上的投影跨度。</summary>
-        private static double ExtentAlong(BoundingBoxXYZ bb, XYZ dir)
+        public static double ExtentAlong(BoundingBoxXYZ bb, XYZ dir)
         {
             double min = double.MaxValue, max = double.MinValue;
 
