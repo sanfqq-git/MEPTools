@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.Linq;
+using MEPTools.FilterCopy.Models;
 using MEPTools.FilterCopy.Services;
 using RevitDoc = Autodesk.Revit.DB.Document;
 using WinForms = System.Windows.Forms;
@@ -11,16 +12,20 @@ namespace MEPTools.FilterCopy.Views
 {
     /// <summary>
     /// 「从其它文档复制视图样板」窗体（纯 WinForms、代码构建、零 XAML）：
-    /// 下拉框选源文档 → 列出该文档所有视图样板 → 勾选 → 复制到当前文档。
+    /// 下拉框选来源（已打开文档 / 当前文档里的 RVT 链接）→ 列出该来源所有视图样板
+    /// → 勾选 → 复制到当前文档。链接未载入时只提示，不读样板。
     /// </summary>
     internal class ViewTemplateCopyForm : WinForms.Form
     {
+        private const string HintDefault = "来源可以是已打开的文档，也可以是当前文档里的 RVT 链接（链接需已载入）；只搬样板本体 + 过滤器，不改现有视图绑定";
+
         private readonly ViewTemplateCopyService _service;
         private readonly BindingList<ViewTemplateInfo> _binding = new BindingList<ViewTemplateInfo>();
 
         private WinForms.ComboBox _cmbDoc;
         private WinForms.DataGridView _grid;
         private WinForms.Label _lblCount;
+        private WinForms.Label _lblHint;
         private WinForms.Button _btnCopy;
         private List<ViewTemplateInfo> _items;
 
@@ -53,11 +58,12 @@ namespace MEPTools.FilterCopy.Views
             {
                 Dock = WinForms.DockStyle.Fill,
                 ColumnCount = 1,
-                RowCount = 3,
+                RowCount = 4,
                 Padding = new WinForms.Padding(12)
             };
             root.ColumnStyles.Add(new WinForms.ColumnStyle(WinForms.SizeType.Percent, 100F));
             root.RowStyles.Add(new WinForms.RowStyle(WinForms.SizeType.AutoSize));
+            root.RowStyles.Add(new WinForms.RowStyle(WinForms.SizeType.Absolute, 36F));
             root.RowStyles.Add(new WinForms.RowStyle(WinForms.SizeType.Percent, 100F));
             root.RowStyles.Add(new WinForms.RowStyle(WinForms.SizeType.AutoSize));
 
@@ -82,21 +88,25 @@ namespace MEPTools.FilterCopy.Views
             {
                 DropDownStyle = WinForms.ComboBoxStyle.DropDownList,
                 Width = 380,
+                DropDownWidth = 560,
                 Margin = new WinForms.Padding(0, 4, 8, 0)
             };
             _cmbDoc.SelectedIndexChanged += (s, e) => LoadTemplates(SelectedDoc());
             docBar.Controls.Add(_cmbDoc);
-
-            docBar.Controls.Add(new WinForms.Label
-            {
-                Text = "只列当前已打开文档；换文档自动刷新列表（只搬样板本体+过滤器，不改现有视图绑定）",
-                AutoSize = true,
-                ForeColor = Color.DimGray,
-                Margin = new WinForms.Padding(2, 8, 0, 0)
-            });
             root.Controls.Add(docBar, 0, 0);
 
-            // ② 样板列表
+            // ② 来源提示（链接未载入时在这里换成下一步动作）
+            _lblHint = new WinForms.Label
+            {
+                Text = HintDefault,
+                AutoSize = false,
+                Dock = WinForms.DockStyle.Fill,
+                ForeColor = Color.DimGray,
+                Margin = new WinForms.Padding(2, 0, 0, 8)
+            };
+            root.Controls.Add(_lblHint, 0, 1);
+
+            // ③ 样板列表
             _grid = new WinForms.DataGridView
             {
                 Dock = WinForms.DockStyle.Fill,
@@ -144,9 +154,9 @@ namespace MEPTools.FilterCopy.Views
                     _grid.Columns[e.ColumnIndex] is WinForms.DataGridViewCheckBoxColumn)
                     UpdateCount();
             };
-            root.Controls.Add(_grid, 0, 1);
+            root.Controls.Add(_grid, 0, 2);
 
-            // ③ 底部
+            // ④ 底部
             var footer = new WinForms.TableLayoutPanel
             {
                 Dock = WinForms.DockStyle.Fill,
@@ -190,7 +200,7 @@ namespace MEPTools.FilterCopy.Views
             buttons.Controls.Add(_btnCopy);
             buttons.Controls.Add(btnClose);
             footer.Controls.Add(buttons, 1, 0);
-            root.Controls.Add(footer, 0, 2);
+            root.Controls.Add(footer, 0, 3);
 
             Controls.Add(root);
             AcceptButton = _btnCopy;
@@ -210,20 +220,14 @@ namespace MEPTools.FilterCopy.Views
 
         // ==================== 数据 ====================
 
-        private sealed class DocItem
+        private SourceDocumentItem SelectedSource()
         {
-            public RevitDoc Doc;
-            public string Display;
-
-            public override string ToString()
-            {
-                return Display;
-            }
+            return _cmbDoc == null ? null : _cmbDoc.SelectedItem as SourceDocumentItem;
         }
 
         private RevitDoc SelectedDoc()
         {
-            var item = _cmbDoc == null ? null : _cmbDoc.SelectedItem as DocItem;
+            var item = SelectedSource();
             return item == null ? null : item.Doc;
         }
 
@@ -231,11 +235,8 @@ namespace MEPTools.FilterCopy.Views
         {
             _cmbDoc.Items.Clear();
 
-            foreach (RevitDoc d in _service.CollectSourceDocuments())
-            {
-                string title = string.IsNullOrEmpty(d.Title) ? "（未命名文档）" : d.Title;
-                _cmbDoc.Items.Add(new DocItem { Doc = d, Display = title });
-            }
+            foreach (SourceDocumentItem item in _service.CollectSourceItems())
+                _cmbDoc.Items.Add(item);
 
             if (_cmbDoc.Items.Count == 0)
             {
@@ -243,7 +244,8 @@ namespace MEPTools.FilterCopy.Views
                 _btnCopy.Enabled = false;
                 LoadTemplates(null);
                 WinForms.MessageBox.Show(this,
-                    "当前 Revit 会话里没有其它已打开的文档。\n请先打开样板来源文件（母版项目 / 标准图库），再回来执行。",
+                    "当前 Revit 会话里没有其它已打开的文档，当前文档里也没有 RVT 链接。\n" +
+                    "请先打开样板来源文件（母版项目 / 标准图库），或在当前文档里链接来源文件后再执行。",
                     Text, WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Information);
                 return;
             }
@@ -263,6 +265,25 @@ namespace MEPTools.FilterCopy.Views
             _binding.ResetBindings();
 
             UpdateCount();
+            UpdateSourceHint();
+        }
+
+        /// <summary>来源不可用（链接未载入）时把提示改成明确的下一步动作。</summary>
+        private void UpdateSourceHint()
+        {
+            if (_lblHint == null) return;
+
+            SourceDocumentItem item = SelectedSource();
+            if (item != null && !item.IsAvailable)
+            {
+                _lblHint.Text = "该链接未载入，读不到它的样板：请先在「管理链接」里载入，再回到这里。";
+                _lblHint.ForeColor = Color.OrangeRed;
+            }
+            else
+            {
+                _lblHint.Text = HintDefault;
+                _lblHint.ForeColor = Color.DimGray;
+            }
         }
 
         private void SetSelection(bool value)
@@ -286,6 +307,15 @@ namespace MEPTools.FilterCopy.Views
         private void BtnCopy_Click(object sender, EventArgs e)
         {
             _grid.EndEdit();
+
+            SourceDocumentItem source = SelectedSource();
+            if (source == null || !source.IsAvailable)
+            {
+                WinForms.MessageBox.Show(this,
+                    "当前选择的来源是未载入的链接，读不到它的样板。\n请先在「管理链接」里载入该链接，再回来复制。",
+                    Text, WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Warning);
+                return;
+            }
 
             List<ViewTemplateInfo> selected = _items == null
                 ? new List<ViewTemplateInfo>()

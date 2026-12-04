@@ -19,11 +19,13 @@ namespace MEPTools.FilterCopy.Services
 
     /// <summary>
     /// 跨文档复制视图样板：
-    /// 1) 列当前会话所有打开的文档（排除当前文档 / 族文档 / 链接文档）；
-    /// 2) 列该文档里全部 IsTemplate 的视图；
+    /// 1) 列样板来源：当前会话其它已打开的文档 + 当前文档里的 RVT 链接（已载入的取链接文档）；
+    /// 2) 列来源文档里全部 IsTemplate 的视图；
     /// 3) ElementTransformUtils.CopyElements(源文档 → 当前文档) 复制样板本体；
     /// 4) 把样板上的过滤器对齐回来：目标文档没同名过滤器就先跨文档复制过滤器，
     ///    再对新样板 AddFilter + SetFilterVisibility + SetFilterOverrides。
+    /// 源文档无论是「打开的文档」还是「链接文档」走的是同一套流程；链接只读，
+    /// 所以只能从链接复制出来，不能往里写。
     /// 异常隔离到“单个样板 / 单个过滤器”粒度，单个失败不影响其它。
     /// </summary>
     public class ViewTemplateCopyService
@@ -100,6 +102,130 @@ namespace MEPTools.FilterCopy.Services
                    string.Equals(pa, pb, StringComparison.OrdinalIgnoreCase);
         }
 
+        /// <summary>
+        /// 样板来源总表：已打开的文档在前，当前文档里的 RVT 链接在后。
+        /// 同一个文件既被打开又被链接时只保留一次（优先「已打开」那份）。
+        /// </summary>
+        public List<SourceDocumentItem> CollectSourceItems()
+        {
+            var items = new List<SourceDocumentItem>();
+            var seenPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            try
+            {
+                foreach (Document d in CollectSourceDocuments())
+                {
+                    string path = SafePath(d);
+                    items.Add(new SourceDocumentItem
+                    {
+                        Doc = d,
+                        IsLink = false,
+                        Display = DisplayTitle(d),
+                        FilePath = path
+                    });
+
+                    if (!string.IsNullOrEmpty(path)) seenPaths.Add(path);
+                }
+            }
+            catch (Exception)
+            {
+                // 枚举打开文档失败就用已收集到的部分
+            }
+
+            foreach (SourceDocumentItem link in CollectLinkSources())
+            {
+                if (!string.IsNullOrEmpty(link.FilePath) && seenPaths.Contains(link.FilePath)) continue;
+
+                items.Add(link);
+                if (!string.IsNullOrEmpty(link.FilePath)) seenPaths.Add(link.FilePath);
+            }
+
+            return items;
+        }
+
+        /// <summary>
+        /// 列出当前文档里的 RVT 链接。
+        /// 已载入的链接直接带出链接文档（GetLinkDocument），可随即读样板、跨文档复制；
+        /// 未载入的也列出来（Doc = null），让用户知道这个文件需要先在「管理链接」里载入。
+        /// </summary>
+        public List<SourceDocumentItem> CollectLinkSources()
+        {
+            var list = new List<SourceDocumentItem>();
+            if (_targetDoc == null) return list;
+
+            try
+            {
+                // 同一链接类型可能挂多个实例，取第一个能拿到文档的实例
+                var loadedByType = new Dictionary<ElementId, Document>();
+                foreach (RevitLinkInstance inst in new FilteredElementCollector(_targetDoc)
+                             .OfClass(typeof(RevitLinkInstance))
+                             .Cast<RevitLinkInstance>())
+                {
+                    if (inst == null) continue;
+
+                    Document linkDoc = null;
+                    try
+                    {
+                        linkDoc = inst.GetLinkDocument();
+                    }
+                    catch (Exception)
+                    {
+                        linkDoc = null;
+                    }
+
+                    if (linkDoc == null || linkDoc.IsFamilyDocument) continue;
+
+                    ElementId typeId = inst.GetTypeId();
+                    if (typeId == null || typeId == ElementId.InvalidElementId) continue;
+                    if (!loadedByType.ContainsKey(typeId)) loadedByType[typeId] = linkDoc;
+                }
+
+                foreach (RevitLinkType linkType in new FilteredElementCollector(_targetDoc)
+                             .OfClass(typeof(RevitLinkType))
+                             .Cast<RevitLinkType>())
+                {
+                    if (linkType == null) continue;
+
+                    Document linkDoc;
+                    loadedByType.TryGetValue(linkType.Id, out linkDoc);
+
+                    if (linkDoc != null)
+                    {
+                        list.Add(new SourceDocumentItem
+                        {
+                            Doc = linkDoc,
+                            IsLink = true,
+                            Display = DisplayTitle(linkDoc) + "（链接）",
+                            FilePath = SafePath(linkDoc)
+                        });
+                    }
+                    else
+                    {
+                        list.Add(new SourceDocumentItem
+                        {
+                            Doc = null,
+                            IsLink = true,
+                            Display = LinkTypeName(linkType) + "（链接·未载入）",
+                            FilePath = LinkTypePath(linkType)
+                        });
+                    }
+                }
+
+                // 已载入的排前面，同类按名称排，和打开文档的分组习惯一致
+                list.Sort((a, b) =>
+                {
+                    if (a.IsAvailable != b.IsAvailable) return a.IsAvailable ? -1 : 1;
+                    return string.Compare(a.Display, b.Display, StringComparison.OrdinalIgnoreCase);
+                });
+            }
+            catch (Exception)
+            {
+                // 链接列不出来就返回已收集到的部分，由界面提示
+            }
+
+            return list;
+        }
+
         /// <summary>收集指定文档里的全部视图样板。</summary>
         public List<ViewTemplateInfo> CollectTemplates(Document sourceDoc)
         {
@@ -168,7 +294,7 @@ namespace MEPTools.FilterCopy.Services
                         catch (Exception ex)
                         {
                             result.FailCount++;
-                            result.Log.Add("[样板失败] " + SafeName(info) + " — " + ex.Message);
+                            result.Log.Add("[样板失败] " + SafeName(info) + " — " + ex.Message + LinkHint(info));
                         }
                     }
 
@@ -216,9 +342,9 @@ namespace MEPTools.FilterCopy.Services
 
             List<FilterSnap> snaps = ReadFilterSnaps(srcDoc, srcTpl);
 
-            // 跨文档复制样板本体
+            // 跨文档复制样板本体（源可以是打开的文档，也可以是链接文档）
             ICollection<ElementId> copied = ElementTransformUtils.CopyElements(
-                srcDoc, new List<ElementId> { info.TemplateId }, dstDoc, Transform.Identity, new CopyPasteOptions());
+                srcDoc, new List<ElementId> { info.TemplateId }, dstDoc, Transform.Identity, CreateCopyOptions());
 
             View newTpl = null;
             if (copied != null)
@@ -247,7 +373,7 @@ namespace MEPTools.FilterCopy.Services
             int applied = ApplyFilters(srcDoc, dstDoc, newTpl, snaps, filterMap, result);
 
             result.SuccessCount++;
-            result.Log.Add("[样板已复制] " + DocTitle(srcDoc) + " / " + srcTpl.Name +
+            result.Log.Add("[样板已复制] " + DocLabel(srcDoc) + " / " + srcTpl.Name +
                            " → 当前文档「" + newTpl.Name + "」，过滤器 " + applied + " 个。");
         }
 
@@ -352,7 +478,7 @@ namespace MEPTools.FilterCopy.Services
             try
             {
                 ICollection<ElementId> copied = ElementTransformUtils.CopyElements(
-                    srcDoc, new List<ElementId> { srcFilterId }, dstDoc, Transform.Identity, new CopyPasteOptions());
+                    srcDoc, new List<ElementId> { srcFilterId }, dstDoc, Transform.Identity, CreateCopyOptions());
 
                 if (copied != null)
                 {
@@ -482,6 +608,118 @@ namespace MEPTools.FilterCopy.Services
             catch (Exception)
             {
                 return "?";
+            }
+        }
+
+        /// <summary>日志里的来源标注：链接文档额外带「（链接）」，方便复盘时看出是哪一类来源。</summary>
+        private static string DocLabel(Document doc)
+        {
+            string title = DocTitle(doc);
+            try
+            {
+                return doc != null && doc.IsLinked ? title + "（链接）" : title;
+            }
+            catch (Exception)
+            {
+                return title;
+            }
+        }
+
+        /// <summary>下拉框显示名，未保存的文档也要有个能认的名字。</summary>
+        private static string DisplayTitle(Document doc)
+        {
+            if (doc == null) return "（未命名文档）";
+            try
+            {
+                return string.IsNullOrEmpty(doc.Title) ? "（未命名文档）" : doc.Title;
+            }
+            catch (Exception)
+            {
+                return "（未命名文档）";
+            }
+        }
+
+        /// <summary>来源是链接时的额外提示：链接里的视图若复制不过去，就先把文件单独打开再复制。</summary>
+        private static string LinkHint(ViewTemplateInfo info)
+        {
+            Document src = info == null ? null : info.SourceDocument;
+            bool isLink;
+            try
+            {
+                isLink = src != null && src.IsLinked;
+            }
+            catch (Exception)
+            {
+                isLink = false;
+            }
+
+            return isLink
+                ? "（来源是链接文件：若 Revit 拒绝复制，可把该链接文件单独打开，再从「已打开文档」里复制）"
+                : string.Empty;
+        }
+
+        /// <summary>
+        /// 跨文档复制统一入口：同名类型/过滤器冲突时按「沿用目标文档已有」处理。
+        /// 不设 handler 时 Revit 会弹模态选择框，API 事务里弹框会卡住整个命令。
+        /// </summary>
+        private static CopyPasteOptions CreateCopyOptions()
+        {
+            var options = new CopyPasteOptions();
+            options.SetDuplicateTypeNamesHandler(new KeepDestinationTypesHandler());
+            return options;
+        }
+
+        private sealed class KeepDestinationTypesHandler : IDuplicateTypeNamesHandler
+        {
+            public DuplicateTypeAction OnDuplicateTypeNamesFound(DuplicateTypeNamesHandlerArgs args)
+            {
+                return DuplicateTypeAction.UseDestinationTypes;
+            }
+        }
+
+        private static string SafePath(Document doc)
+        {
+            if (doc == null) return null;
+            try
+            {
+                string path = doc.PathName;
+                return string.IsNullOrEmpty(path) ? null : path;
+            }
+            catch (Exception)
+            {
+                return null;
+            }
+        }
+
+        private static string LinkTypeName(RevitLinkType linkType)
+        {
+            try
+            {
+                return string.IsNullOrEmpty(linkType.Name) ? "（未命名链接）" : linkType.Name;
+            }
+            catch (Exception)
+            {
+                return "（未命名链接）";
+            }
+        }
+
+        /// <summary>未载入的链接只能从类型上拿文件路径，拿不到就返回 null（仅用于去重）。</summary>
+        private static string LinkTypePath(RevitLinkType linkType)
+        {
+            try
+            {
+                ExternalFileReference reference = linkType.GetExternalFileReference();
+                if (reference == null) return null;
+
+                ModelPath modelPath = reference.GetAbsolutePath();
+                if (modelPath == null) return null;
+
+                string path = ModelPathUtils.ConvertModelPathToUserVisiblePath(modelPath);
+                return string.IsNullOrEmpty(path) ? null : path;
+            }
+            catch (Exception)
+            {
+                return null;
             }
         }
     }
