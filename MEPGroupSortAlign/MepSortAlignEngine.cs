@@ -104,12 +104,16 @@ namespace MEPTools.MEPGroupSortAlign
 
             // ==================== 局部辅助函数 ====================
 
+            // ---------- 截面半厚度：几何投影优先，参数 Width/2 回退 ----------
+            bool useProjectedSize = MEPConfig.GetBool("MEPGroupSortAlign.UseProjectedSize", true);
+            double rotateLogTolMM = MEPConfig.GetDouble("MEPGroupSortAlign.RotateLogToleranceMm", 1.0);
+            double rotateLogTolInternal = UnitUtils.ConvertToInternalUnits(rotateLogTolMM, UnitTypeId.Millimeters);
+            MEPLogger.Instance.AppendLine(
+                $"截面厚度取值: {(useProjectedSize ? "几何投影" : "参数 Width/2")}，旋转判定阈值: {rotateLogTolMM:0.##} mm");
+
             double GetRadius(Element elem)
             {
-                if (elem is Pipe pipe) return pipe.Diameter / 2.0;
-                if (elem is Duct duct) return Math.Max(duct.Width, duct.Height) / 2.0;
-                if (elem is CableTray tray) return Math.Max(tray.Width, tray.Height) / 2.0;
-                return 0.0;
+                return GetSectionHalfExtent(elem, perpVecBase, useProjectedSize, rotateLogTolInternal);
             }
 
             void RestorePositions()
@@ -453,6 +457,136 @@ namespace MEPTools.MEPGroupSortAlign
             }
 
             return groups;
+        }
+
+        // ==================== 截面尺寸辅助（宽度 / 高度使用修正） ====================
+
+        private const double SizeEpsilon = 1e-9;
+
+        /// <summary>
+        /// 取元素截面在 perpVec 方向上的半厚度，用于净距计算与基准边缘定位。
+        /// 管道 = 直径 / 2；风管、线槽 = 连接件坐标系上的几何投影（优先）、参数 Width / 2（回退）。
+        /// </summary>
+        private static double GetSectionHalfExtent(
+            Element elem, XYZ perpVec, bool useProjection, double rotateLogToleranceInternal)
+        {
+            // 管道：圆截面，直径即实际厚度，不受朝向影响
+            if (elem is Pipe pipe) return pipe.Diameter / 2.0;
+
+            if (!(elem is Duct) && !(elem is CableTray)) return 0.0;
+
+            if (useProjection)
+            {
+                double projectedHalf;
+                if (TryGetProjectedHalfExtent(elem, perpVec, out projectedHalf))
+                {
+                    // 与参数法对比：差异超阈值说明元素被绕轴旋转过（高宽互调）
+                    double paramHalf = GetParamHalfExtent(elem);
+                    if (paramHalf > SizeEpsilon &&
+                        Math.Abs(projectedHalf - paramHalf) > rotateLogToleranceInternal)
+                    {
+                        MEPLogger.Instance.AppendLine(
+                            $"疑似绕轴旋转（ID {elem.Id}）：投影半厚 {ToMm(projectedHalf):0.###} mm，" +
+                            $"参数 Width/2 = {ToMm(paramHalf):0.###} mm，本次按投影值计算。");
+                    }
+                    return projectedHalf;
+                }
+
+                MEPLogger.Instance.AppendLine($"截面投影不可用（ID {elem.Id}），回退参数法 Width/2。");
+            }
+
+            return GetParamHalfExtent(elem);
+        }
+
+        /// <summary>
+        /// 用连接件坐标系把截面投影到 perpVec 方向：半厚 = (W·|BX·u| + H·|BY·u|) / 2。
+        /// 连接件宽度对应坐标系 X 轴、高度对应 Y 轴、Z 轴为截面法向。
+        /// </summary>
+        private static bool TryGetProjectedHalfExtent(Element elem, XYZ perpVec, out double halfExtent)
+        {
+            halfExtent = 0.0;
+
+            Connector con = GetSectionConnector(elem);
+            if (con == null) return false;
+
+            try
+            {
+                if (con.Shape == ConnectorProfileType.Round)
+                {
+                    double r = con.Radius;
+                    if (r <= SizeEpsilon) return false;
+                    halfExtent = r;
+                    return true;
+                }
+
+                Transform cs = con.CoordinateSystem;
+                if (cs == null) return false;
+
+                double w = Math.Abs(con.Width);
+                double h = Math.Abs(con.Height);
+                if (w <= SizeEpsilon || h <= SizeEpsilon) return false;
+
+                double projX = Math.Abs(cs.BasisX.DotProduct(perpVec));
+                double projY = Math.Abs(cs.BasisY.DotProduct(perpVec));
+
+                double half = (w * projX + h * projY) / 2.0;
+                if (half <= SizeEpsilon) return false;
+
+                halfExtent = half;
+                return true;
+            }
+            catch (Exception)
+            {
+                return false;   // 逻辑连接件取坐标系会抛异常，交给参数回退
+            }
+        }
+
+        /// <summary>取一个可用的端点连接件（跳过逻辑连接件）。</summary>
+        private static Connector GetSectionConnector(Element elem)
+        {
+            MEPCurve mep = elem as MEPCurve;
+            if (mep == null) return null;
+
+            ConnectorManager cm = mep.ConnectorManager;
+            if (cm == null) return null;
+
+            Connector other = null;
+            foreach (Connector c in cm.Connectors)
+            {
+                if (c == null) continue;
+                if (c.ConnectorType == ConnectorType.Logical) continue;
+                if (c.ConnectorType == ConnectorType.End) return c;
+                if (other == null) other = c;
+            }
+            return other;
+        }
+
+        /// <summary>参数法：风管 / 线槽取 Width / 2，圆截面兜底取 Diameter / 2。</summary>
+        private static double GetParamHalfExtent(Element elem)
+        {
+            double w = 0.0;
+            try
+            {
+                if (elem is Duct duct) w = duct.Width;
+                else if (elem is CableTray tray) w = tray.Width;
+            }
+            catch (Exception) { }
+
+            if (w > SizeEpsilon) return w / 2.0;
+
+            try
+            {
+                if (elem is Duct roundDuct && roundDuct.Diameter > SizeEpsilon)
+                    return roundDuct.Diameter / 2.0;
+            }
+            catch (Exception) { }
+
+            return 0.0;
+        }
+
+        private static double ToMm(double internalLength)
+        {
+            return UnitUtils.ConvertFromInternalUnits(internalLength, UnitTypeId.Millimeters);
         }
 
         // ==================== 输入框 ====================

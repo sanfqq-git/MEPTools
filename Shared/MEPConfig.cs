@@ -117,6 +117,12 @@ namespace MEPTools.Shared
             new KeyValuePair<string,string>("DuctResize.Msg.SummaryFailed",
                 "；失败 {0} 个，详见日志"),
             new KeyValuePair<string,string>("DuctResize.Msg.Error",             "执行出错：{0}"),
+
+            // ================= MEPGroupSortAlign：分组排序对齐 =================
+            // 截面厚度取值：true = 按连接件坐标系做几何投影（可识别绕轴旋转、高宽互调的风管）；false = 回退参数 Width/2
+            new KeyValuePair<string,string>("MEPGroupSortAlign.UseProjectedSize",      "true"),
+            // 投影半厚与参数 Width/2 的差异超过该值（mm）时，日志提示“疑似绕轴旋转”
+            new KeyValuePair<string,string>("MEPGroupSortAlign.RotateLogToleranceMm",  "1.0"),
         };
 
         private static void EnsureLoaded()
