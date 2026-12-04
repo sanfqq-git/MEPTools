@@ -19,6 +19,9 @@ namespace MEPTools.Shared
         /// <summary>未配置路径时的默认文件名（放在插件目录下）。</summary>
         public const string DefaultFileName = "族要求.md";
 
+        /// <summary>模板版本标记：旧版内置模板（无标记）会在打开时自动升级。</summary>
+        private const string TemplateMark = "<!-- MEPTools 族要求模板 v2 -->";
+
         /// <summary>取文档路径：配置为空时回落到插件目录下的默认文件。</summary>
         public static string GetPath()
         {
@@ -54,7 +57,10 @@ namespace MEPTools.Shared
             catch { }
         }
 
-        /// <summary>文件不存在时按内置模板生成；返回空串表示成功，否则返回错误信息。</summary>
+        /// <summary>
+        /// 文件不存在时按内置模板生成；已存在但属于旧版内置模板（无版本标记）时自动升级。
+        /// 返回空串表示成功，否则返回错误信息。
+        /// </summary>
         public static string EnsureFile(string path)
         {
             try
@@ -62,7 +68,21 @@ namespace MEPTools.Shared
                 string p = (path ?? "").Trim();
                 if (p.Length == 0) p = GetPath();
 
-                if (File.Exists(p)) return "";
+                if (File.Exists(p))
+                {
+                    // 只升级自己生成的旧模板，用户自己改过、或不是模板内容的文件一律不动
+                    try
+                    {
+                        string old = File.ReadAllText(p);
+                        bool looksLikeOldTemplate = old.IndexOf("本文件由 MEPTools 自动生成", StringComparison.Ordinal) >= 0
+                                                 || old.IndexOf("MEPTools 族要求模板", StringComparison.Ordinal) >= 0;
+                        if (looksLikeOldTemplate && old.IndexOf(TemplateMark, StringComparison.Ordinal) < 0)
+                            File.WriteAllText(p, BuildTemplate(), new UTF8Encoding(false));
+                    }
+                    catch { }
+
+                    return "";
+                }
 
                 string dir = Path.GetDirectoryName(p);
                 if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
@@ -96,69 +116,100 @@ namespace MEPTools.Shared
             }
         }
 
-        /// <summary>内置模板正文（一份合并：通用要求 / 地孔 / 墙洞 / 文档要求 / 常见问题）。</summary>
+        /// <summary>内置模板正文（中英双语，一份合并：族要求 / 方向对应 / 项目要求 / 排错）。</summary>
         public static string BuildTemplate()
         {
             var sb = new StringBuilder();
 
-            sb.AppendLine("# 地孔 / 墙洞 族要求（MEPTools）");
+            // ---------------- 中文 ----------------
+            sb.AppendLine(TemplateMark);
+            sb.AppendLine("# 地孔 / 墙洞 族要求");
             sb.AppendLine();
-            sb.AppendLine("> 本文件由 MEPTools 自动生成，可自行修改。");
-            sb.AppendLine("> 插件只负责「摆放族 + 写参数」，族的几何与剪切由族本身负责，因此族的形态必须满足下面的要求。");
-            sb.AppendLine("> 文档位置可在【地孔设置】/【墙洞设置】的「族要求文档」里指定。");
+            sb.AppendLine("> 插件只做两件事：把族放到位置、给三个尺寸参数赋值。洞能不能开出来、尺寸对不对，取决于族本身。");
+            sb.AppendLine("> 下面 6 条过了就能用。本文件可自行修改；路径在【地孔设置】/【墙洞设置】的「族要求文档」。");
             sb.AppendLine();
-
-            sb.AppendLine("## 1 通用要求（两类洞都适用）");
-            sb.AppendLine();
-            sb.AppendLine("| # | 要求 | 不满足时的现象 | 族里怎么自查 |");
-            sb.AppendLine("|---|------|----------------|--------------|");
-            sb.AppendLine("| 1 | 必须是 **基于标高的可自由放置族** | 报「不是基于标高的可自由放置族」，事务回滚 | 新建族时选「基于标高的公制常规模型」类样板 |");
-            sb.AppendLine("| 2 | 三个尺寸参数必须是 **实例参数**、**长度(Length)型**、**可写（非只读）** | 报「族缺少可写参数」，事务回滚 | 族类型 → 参数表，看该参数的「类型」列不是「类型参数」 |");
-            sb.AppendLine("| 3 | 族的开洞实体必须是 **VOID（空心）** 实体，并已剪切几何图形 | 尺寸对但模型上没有洞，只多出一个实体 | 选中实体看属性「实心/空心」；实体需勾选「剪切几何图形」 |");
-            sb.AppendLine("| 4 | 族几何应围绕自身原点成形，不要有远离主体的参照平面或辅助实体 | 洞口位置偏移、尺寸被撑大 | 打开族三维视图，删掉孤立参照平面/隐藏实体 |");
-            sb.AppendLine("| 5 | 族要能绕 Z 轴旋转（用于洞口对齐 MEP 走向 / 墙体方向） | 洞口方向不对 | 族不要加锁定约束 |");
-            sb.AppendLine("| 6 | 族必须有类别（FamilyCategory 不为空） | 设置界面禁止保存 | 族属性 → 族类别 |");
+            sb.AppendLine("English version is at the bottom of this file. / 英文版在本文件末尾。");
             sb.AppendLine();
 
-            sb.AppendLine("## 2 地孔族要求");
+            sb.AppendLine("## 1 族必须满足（6 条）");
             sb.AppendLine();
-            sb.AppendLine("- 宽度参数 = **平面 U 方向**（水平面内，与所穿 MEP 走向相关）");
-            sb.AppendLine("- 高度参数 = **平面 V 方向**（水平面内，与 U 垂直）");
-            sb.AppendLine("- 深度参数 = **竖直方向（板厚）**");
-            sb.AppendLine("- 板厚方向对齐方式由配置 `FloorHole.VerticalAlign` 控制：`middle`（默认，竖直居中）/ `bottom`（贴板底）/ `top`（贴板顶）");
-            sb.AppendLine("- 桥架附加高只作用于**平面**（桥架高度方向两侧各外扩一半），竖直深度恒等于板厚，不受附加高影响");
-            sb.AppendLine();
-            sb.AppendLine("自查方法：在项目里放一个该族实例，分别改这三个参数，确认「平面长」「平面宽」「竖直厚度」分别跟着变。");
-            sb.AppendLine();
-
-            sb.AppendLine("## 3 墙洞族要求");
-            sb.AppendLine();
-            sb.AppendLine("- 宽度参数 = **沿墙方向**");
-            sb.AppendLine("- 高度参数 = **竖直方向**");
-            sb.AppendLine("- 深度参数 = **墙厚方向**");
-            sb.AppendLine("- 洞口由插件放在墙中心面上，族不要依赖「基于墙」的宿主，仍须是**基于标高的自由放置族**");
-            sb.AppendLine();
-            sb.AppendLine("自查方法：放一个实例，改三个参数，确认沿墙长度、竖直高度、墙厚分别跟着变。");
+            sb.AppendLine("| # | 要求 | 不满足会怎样 |");
+            sb.AppendLine("|---|------|--------------|");
+            sb.AppendLine("| 1 | 基于标高的常规模型（可自由放置） | 报「不是基于标高的可自由放置族」 |");
+            sb.AppendLine("| 2 | 宽 / 高 / 深 是三个**不同的实例参数**，类型=长度，不能只读 | 报「族缺少可写参数」 |");
+            sb.AppendLine("| 3 | 洞体是**空心(Void)**实体，并且已剪切几何图形 | 尺寸对了，但模型上看不到洞 |");
+            sb.AppendLine("| 4 | 几何围绕族原点，别留远处的参照平面或辅助实体 | 洞口偏移、尺寸被撑大 |");
+            sb.AppendLine("| 5 | 族要能绕竖直轴旋转 | 洞口方向歪 |");
+            sb.AppendLine("| 6 | 族类别不能为空 | 设置界面不让保存 |");
             sb.AppendLine();
 
-            sb.AppendLine("## 4 对项目文档的要求");
+            sb.AppendLine("## 2 三个参数对应哪个方向（最容易错）");
             sb.AppendLine();
-            sb.AppendLine("| # | 要求 | 说明 |");
-            sb.AppendLine("|---|------|------|");
-            sb.AppendLine("| 1 | MEP 必须来自 **链接模型**，本图元素选不中 | 选择过滤器只放行链接元素 |");
-            sb.AppendLine("| 2 | 所有 MEP 必须来自 **同一个链接实例** | 跨链接会报「所有管线必须来自同一个链接」 |");
-            sb.AppendLine("| 3 | 链接必须 **已加载** | 未载入的链接无法解析 |");
-            sb.AppendLine("| 4 | 地孔必须选 **水平楼板**，且有实体几何 | 斜板、坡道会算错 |");
-            sb.AppendLine("| 5 | 墙洞必须选 **链接里的墙** | 本图墙不在过滤器范围内 |");
-            sb.AppendLine("| 6 | 项目里 **必须有标高**，且族已载入当前项目 | 缺标高直接报错；族未载入时设置界面不允许保存 |");
+            sb.AppendLine("- **地孔**：宽 = 平面 U、高 = 平面 V（都在水平面内，互相垂直）、深 = 板厚（竖直）");
+            sb.AppendLine("- **墙洞**：宽 = 沿墙、高 = 竖直、深 = 墙厚");
+            sb.AppendLine();
+            sb.AppendLine("自查：项目里放一个该族实例，逐个改这三个参数，看几何是不是对应方向在变。");
             sb.AppendLine();
 
-            sb.AppendLine("## 5 常见问题");
+            sb.AppendLine("## 3 项目文件要满足（4 条）");
             sb.AppendLine();
-            sb.AppendLine("- 尺寸对、但模型上没有洞 → 族实体不是 VOID（见 1-3）");
-            sb.AppendLine("- 参数写了尺寸不变 → 参数没驱动几何，或宽/高/深绑错方向（见第 2、3 节）");
-            sb.AppendLine("- 换项目后配置用不了 → 族没载入，或参数名改了，进【设置】重新选一次");
-            sb.AppendLine("- 洞口偏大/偏移 → 族里有远离主体的参照平面或实体（见 1-4）");
+            sb.AppendLine("1. 要穿的 MEP 在**链接模型**里，并且链接已加载");
+            sb.AppendLine("2. 同一次开孔的 MEP 必须来自**同一个链接实例**");
+            sb.AppendLine("3. 地孔只能选**水平楼板**（有实体几何）");
+            sb.AppendLine("4. 项目里至少有一个标高；族已载入本项目");
+            sb.AppendLine();
+
+            sb.AppendLine("## 4 出问题先看这里");
+            sb.AppendLine();
+            sb.AppendLine("- 尺寸对、但没洞 → 第 1 节第 3 条");
+            sb.AppendLine("- 参数改了尺寸不变 → 第 1 节第 2 条，或第 2 节方向绑错");
+            sb.AppendLine("- 洞口偏大 / 偏移 → 第 1 节第 4 条");
+            sb.AppendLine("- 换项目后失效 → 族没载入或参数名改了，进【设置】重新选一次");
+            sb.AppendLine();
+
+            // ---------------- English ----------------
+            sb.AppendLine("---");
+            sb.AppendLine();
+            sb.AppendLine("# Family Requirements (Floor Hole / Wall Hole)");
+            sb.AppendLine();
+            sb.AppendLine("> The add-in only does two things: place the family, and set three size parameters.");
+            sb.AppendLine("> Whether a real opening appears depends on the family itself. Pass the 6 rules below and it works.");
+            sb.AppendLine();
+
+            sb.AppendLine("## 1 Family must meet (6 rules)");
+            sb.AppendLine();
+            sb.AppendLine("| # | Requirement | If not met |");
+            sb.AppendLine("|---|-------------|-----------|");
+            sb.AppendLine("| 1 | Level-based generic model family (free placement) | Error: not a level-based free-placement family |");
+            sb.AppendLine("| 2 | Width / Height / Depth are three **different instance parameters**, type = Length, not read-only | Error: family has no writable parameters |");
+            sb.AppendLine("| 3 | The opening body is a **Void** solid and cuts geometry | Size looks right but no hole in the model |");
+            sb.AppendLine("| 4 | Geometry is built around the family origin; no far-away reference planes or helper solids | Opening offset, oversize |");
+            sb.AppendLine("| 5 | Family can rotate about the vertical axis | Opening faces the wrong way |");
+            sb.AppendLine("| 6 | Family category is not empty | Settings window refuses to save |");
+            sb.AppendLine();
+
+            sb.AppendLine("## 2 Which direction each parameter drives (most common mistake)");
+            sb.AppendLine();
+            sb.AppendLine("- **Floor hole**: Width = plan U, Height = plan V (both horizontal, perpendicular), Depth = slab thickness (vertical)");
+            sb.AppendLine("- **Wall hole**: Width = along wall, Height = vertical, Depth = wall thickness");
+            sb.AppendLine();
+            sb.AppendLine("Self check: place one instance in the project, change each parameter one at a time, and confirm the matching direction changes.");
+            sb.AppendLine();
+
+            sb.AppendLine("## 3 Project requirements (4 rules)");
+            sb.AppendLine();
+            sb.AppendLine("1. The MEP to penetrate must be in a **linked model**, and the link must be loaded");
+            sb.AppendLine("2. All MEP of one run must come from the **same link instance**");
+            sb.AppendLine("3. A floor hole needs a **horizontal floor** with solid geometry");
+            sb.AppendLine("4. The project needs at least one Level, and the family must be loaded in the project");
+            sb.AppendLine();
+
+            sb.AppendLine("## 4 Troubleshooting");
+            sb.AppendLine();
+            sb.AppendLine("- Right size but no opening → rule 3 in section 1");
+            sb.AppendLine("- Parameter changes do nothing → rule 2 in section 1, or wrong direction mapping in section 2");
+            sb.AppendLine("- Opening too big / offset → rule 4 in section 1");
+            sb.AppendLine("- Works in one project, not in another → family not loaded or parameter names changed; re-select them in Settings");
 
             return sb.ToString();
         }
