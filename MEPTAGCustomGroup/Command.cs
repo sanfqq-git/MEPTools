@@ -23,16 +23,47 @@ namespace MEPTools.MEPGroupTag
         // 记录本次命令生成的所有 Tag，用于事务提交后统一置为选中
         private readonly List<ElementId> _createdTagIds = new List<ElementId>();
 
+        // 链接拾取过滤器：filterActive=true 时只放行 targetLinkId 这一个链接实例（其余链接的元素点不到）。
+        // AllowElement 保持宽松（个别情况下 Revit 传进来的是链接内元素本身），真正的判定放在 AllowReference，
+        // 那里会同时校验「宿主链接实例 Id」+「链接内元素类别」，双保险，不会因为一个分支失效而漏过别的 link。
         private class LinkMEPSelectionFilter : ISelectionFilter
         {
             private readonly Document _doc;
-            public LinkMEPSelectionFilter(Document doc) { _doc = doc; }
-            public bool AllowElement(Element elem) => elem is RevitLinkInstance;
+            private readonly ElementId _targetLinkId;
+            private readonly bool _filterActive;
+
+            public LinkMEPSelectionFilter(Document doc, ElementId targetLinkId, bool filterActive)
+            {
+                _doc = doc;
+                _targetLinkId = targetLinkId ?? ElementId.InvalidElementId;
+                _filterActive = filterActive
+                    && _targetLinkId.IntegerValue != ElementId.InvalidElementId.IntegerValue;
+            }
+
+            public bool AllowElement(Element elem)
+            {
+                if (elem == null) return false;
+                if (!_filterActive) return elem is RevitLinkInstance;
+
+                RevitLinkInstance inst = elem as RevitLinkInstance;
+                if (inst != null) return inst.Id.IntegerValue == _targetLinkId.IntegerValue;
+                return true;   // 兜底：交给 AllowReference 复核
+            }
+
             public bool AllowReference(Reference reference, XYZ position)
             {
+                if (reference == null) return false;
+
+                // 硬拦：不是锁定的那个链接实例，直接拒绝
+                if (_filterActive && reference.ElementId.IntegerValue != _targetLinkId.IntegerValue) return false;
+
                 var inst = _doc.GetElement(reference.ElementId) as RevitLinkInstance;
                 var linkDoc = inst?.GetLinkDocument();
-                var elem = linkDoc?.GetElement(reference.LinkedElementId);
+                if (linkDoc == null) return false;
+                if (reference.LinkedElementId == null ||
+                    reference.LinkedElementId.IntegerValue == ElementId.InvalidElementId.IntegerValue) return false;
+
+                var elem = linkDoc.GetElement(reference.LinkedElementId);
                 return elem is Pipe || elem is Duct || elem is CableTray;
             }
         }
@@ -735,35 +766,85 @@ namespace MEPTools.MEPGroupTag
                 if (result.Count > 0) return result;
             }
 
-            InfoCenterTip.Show("请选择 MEP 元素（支持 Link 内部元素）。");
+            // ===== 链接拾取（口径甲）：先在图面拾取一批链接元素，拾取返回后再按归属链接个数判定是否弹窗 =====
+            // 本图已有 MEP 预选时上面就 return 了，走不到这里。
+            // 第一轮拾取不限定链接：由用户先点/框一批；返回后 LinkGate.ResolveAfterPicked 按实例归组，
+            // 只命中 1 个链接自动锁定，≥2 个链接才弹选择窗体。
+            InfoCenterTip.Show("请选择 LINK 内的 MEP 元素（可多选，按空格完成）。");
+            IList<Reference> refs;
             try
             {
                 using (var finisher = new SpaceKeyFinisher())
                 {
                     finisher.Enable();
-                    IList<Reference> refs = uiDoc.Selection.PickObjects(ObjectType.LinkedElement, new LinkMEPSelectionFilter(doc), "请选择 LINK 中的 MEP 元素，按空格完成");
-                    foreach (Reference reference in refs)
+                    refs = uiDoc.Selection.PickObjects(
+                        ObjectType.LinkedElement,
+                        new LinkMEPSelectionFilter(doc, ElementId.InvalidElementId, false),
+                        LinkGateResult.DefaultPickPrompt);
+                }
+            }
+            catch (Autodesk.Revit.Exceptions.OperationCanceledException)
+            {
+                return result;
+            }
+
+            // 拾取后门禁：按这批 Reference 命中的链接实例个数决定锁定策略；用户取消 → 返回空表退出
+            LinkGateResult linkGate = LinkGate.ResolveAfterPicked(uiDoc, "高度分组 TAG", refs);
+            if (linkGate == null || !linkGate.Proceed) return result;
+
+            // 选完链接之后链接被卸载/关闭：提前拦住，不进入解析
+            if (linkGate.FilterActive && !LinkGate.IsLinkUsable(doc, linkGate.FilterLinkInstanceId))
+            {
+                InfoCenterTip.Show("目标链接已卸载或已关闭，请重新运行命令。");
+                return result;
+            }
+
+            // 锁定之后不丢旧结果：只把不属于锁定链接的拾取项筛掉，剩下的直接进排版
+            IList<Reference> scoped = LinkGate.FilterRefsToLockedLink(doc, refs, linkGate);
+
+            // 兜底：第一轮拾取里一个都不属于锁定链接（选错了链接）→ 才在锁定链接内补拾一次
+            if (linkGate.FilterActive && scoped.Count == 0)
+            {
+                MEPLogger.Instance.AppendLine("  → 第一轮拾取里没有属于锁定链接的元素，改为在锁定链接内补拾一次");
+                IList<Reference> repicked = LinkGate.RepickInLockedLink(uiDoc, linkGate,
+                    id => new LinkMEPSelectionFilter(doc, id, true));
+
+                // ESC 视为主动放弃本次排版：直接收工，不动模型
+                if (repicked == null || repicked.Count == 0)
+                {
+                    MEPLogger.Instance.AppendLine("  → 补拾被取消，命令结束，未做任何修改。");
+                    InfoCenterTip.Show("已取消拾取，本次未做任何修改。");
+                    return result;
+                }
+
+                scoped = LinkGate.FilterRefsToLockedLink(doc, repicked, linkGate);
+            }
+
+            foreach (Reference reference in scoped)
+            {
+                RevitLinkInstance inst = doc.GetElement(reference.ElementId) as RevitLinkInstance;
+                if (inst != null && reference.LinkedElementId != ElementId.InvalidElementId)
+                {
+                    Document linkDoc = inst.GetLinkDocument();
+                    Element linkedElem = linkDoc?.GetElement(reference.LinkedElementId);
+                    if (linkedElem is Pipe || linkedElem is Duct || linkedElem is CableTray)
                     {
-                        RevitLinkInstance inst = doc.GetElement(reference.ElementId) as RevitLinkInstance;
-                        if (inst != null && reference.LinkedElementId != ElementId.InvalidElementId)
-                        {
-                            Document linkDoc = inst.GetLinkDocument();
-                            Element linkedElem = linkDoc?.GetElement(reference.LinkedElementId);
-                            if (linkedElem is Pipe || linkedElem is Duct || linkedElem is CableTray)
-                            {
-                                Transform tf = inst.GetTotalTransform();
-                                result.Add(new ElemInfo { 
-                                    Elem = linkedElem, 
-                                    Ref = reference, 
-                                    WorldCenter = GetElementCenter(linkedElem, tf),
-                                    LinkTransform = tf
-                                });
-                            }
-                        }
+                        Transform tf = inst.GetTotalTransform();
+                        result.Add(new ElemInfo {
+                            Elem = linkedElem,
+                            Ref = reference,
+                            WorldCenter = GetElementCenter(linkedElem, tf),
+                            LinkTransform = tf
+                        });
                     }
                 }
             }
-            catch (Autodesk.Revit.Exceptions.OperationCanceledException) { }
+            if (result.Count == 0 && linkGate.FilterActive)
+            {
+                MEPLogger.Instance.AppendLine($"  [提示] 锁定的链接「{linkGate.FilterLinkLabel}」里没有可用的 MEP 管线。");
+                InfoCenterTip.Show($"锁定的「{linkGate.FilterLinkLabel}」里没有拾取到管道 / 风管 / 桥架，请重跑命令并重新拾取。");
+            }
+
             return result;
         }
 

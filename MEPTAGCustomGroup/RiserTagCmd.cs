@@ -1,6 +1,7 @@
 ﻿using System;
 using System.Collections.Generic;
 using System.Diagnostics;
+using System.Globalization;
 using System.Linq;
 using Autodesk.Revit.Attributes;
 using Autodesk.Revit.DB;
@@ -19,6 +20,9 @@ namespace MEPTools.MEPGroupTag
     /// 与平面 TAG 的差异：
     ///   1. 不做底部标高分组，改为「垂直判定 + 同类别同 XY 聚类」，同位置被楼板断成多段的立管只出一个 Tag；
     ///      垂直判定只看「轴线在水平面的投影偏移 ≤ XY 容差」，与高差无关（另加 1mm 退化构件兜底）；
+    ///      聚类额外要求「系统名 + 计算尺寸」一致 —— 管井里同一平面位置上下换专业 / 换管径
+    ///      （给水→排水、DN150→DN100、强电桥架→弱电桥架）其实是两根不同的管，并成一根会静默丢掉上层 Tag；
+    ///      系统 / 尺寸取不到（空串）时视为一致，退回旧行为，避免把没接系统的段全部拆散；
     ///   2. 排序：先按视图「从左到右」分列（列容差 = 立管判定 XY 容差），列内再「从上到下」，三类混排（不按类别分段）；
     ///   3. Tag 引线：主行是否带引线由「主行加引线」总开关控制（默认不勾 = 纯文字清单）；
     ///      勾了用 LeaderEndCondition = Attached，端点由 Revit 自动贴到立管外壁；
@@ -51,6 +55,8 @@ namespace MEPTools.MEPGroupTag
             public XYZ P0;   // 世界坐标（已乘 Link 变换）
             public XYZ P1;
             public BuiltInCategory TagCategory;
+            public string SystemKey = "";   // 系统名（合并判据之一，取不到 = 空串）
+            public string SizeKey = "";     // 计算尺寸（合并判据之一，取不到 = 空串）
         }
 
         private sealed class RiserItem
@@ -63,6 +69,8 @@ namespace MEPTools.MEPGroupTag
             public double SortRight;
             public double SortUp;
             public BuiltInCategory TagCategory;
+            public string SystemKey = ""; // 这根立管的系统名（同位置换系统时用来区分两根）
+            public string SizeKey = "";   // 这根立管的计算尺寸（同位置换管径时用来区分两根）
             public readonly List<ElementId> SegmentIds = new List<ElementId>();
         }
 
@@ -120,7 +128,8 @@ namespace MEPTools.MEPGroupTag
 
                     logger.AppendLine(
                         $"  [{CategoryLabel(p.TagCategory)}] Id={p.Elem.Id.IntegerValue} " +
-                        $"平面偏移={ToMM(horiz):F1} mm 高差={ToMM(dz):F1} mm → {(isVertical ? "立管" : "非立管，跳过")}");
+                        $"平面偏移={ToMM(horiz):F1} mm 高差={ToMM(dz):F1} mm " +
+                        $"系统={ShowKey(p.SystemKey)} 尺寸={ShowKey(p.SizeKey)} → {(isVertical ? "立管" : "非立管，跳过")}");
 
                     if (isVertical) verticalMeps.Add(p);
                     else nonVerticalCount++;
@@ -181,7 +190,7 @@ namespace MEPTools.MEPGroupTag
                     logger.AppendLine(
                         $"  #{i + 1} [{CategoryLabel(r.TagCategory)}] 宿主 Id={r.Host.Id.IntegerValue} " +
                         $"位置=({ToMM(r.AxisXY.X):F1}, {ToMM(r.AxisXY.Y):F1}) SortRight={ToMM(r.SortRight):F1} " +
-                        $"Z=[{ToMM(r.ZMin):F0}, {ToMM(r.ZMax):F0}] 段数={r.SegmentIds.Count}");
+                        $"Z=[{ToMM(r.ZMin):F0}, {ToMM(r.ZMax):F0}] 系统={ShowKey(r.SystemKey)} 尺寸={ShowKey(r.SizeKey)} 段数={r.SegmentIds.Count}");
                 }
                 logger.AppendLine(
                     $"  合计：输入 MEP {rawMeps.Count} 个，非立管 {nonVerticalCount} 个，合并后立管 {risers.Count} 根" +
@@ -349,20 +358,126 @@ namespace MEPTools.MEPGroupTag
             return sym != null && sym.Category != null && sym.Category.Id.IntegerValue == (int)cat;
         }
 
+        // ======================= 合并判据（系统 / 尺寸） =======================
+
+        /// <summary>
+        /// 合并判据比较：任一方取不到值（空串）就视为「一致」，放行合并。
+        /// 这是稳定优先的取舍 —— 族里没写尺寸 / 管段没接系统时，宁可沿用旧的
+        /// 「同类别同位置就合并」行为，也不能把一根真正的立管拆成好几个 Tag。
+        /// 只有两边都取到了值、且确实不同时，才判为两根不同的立管。
+        /// </summary>
+        private static bool SameMergeKey(string a, string b)
+        {
+            if (string.IsNullOrEmpty(a) || string.IsNullOrEmpty(b)) return true;
+            return string.Equals(a, b, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string ShowKey(string key)
+        {
+            return string.IsNullOrEmpty(key) ? "(未知)" : key;
+        }
+
+        /// <summary>系统名：MEPCurve.MEPSystem.Name。未连接系统时返回空串。</summary>
+        private static string GetSystemKey(Element elem)
+        {
+            try
+            {
+                MEPCurve curve = elem as MEPCurve;
+                if (curve == null) return "";
+
+                MEPSystem system = curve.MEPSystem;
+                if (system == null) return "";
+
+                string name = system.Name;
+                return string.IsNullOrWhiteSpace(name) ? "" : name.Trim();
+            }
+            catch (Exception ex)
+            {
+                MEPLogger.Instance.AppendLine($"  [警告] 读取系统名失败（Id={elem?.Id.IntegerValue}）：{ex.Message}");
+                return "";
+            }
+        }
+
+        /// <summary>
+        /// 尺寸：优先「计算尺寸」，再退「直径」，最后退「宽 x 高」。
+        /// 全部走参数取值（不碰 Duct.Diameter 之类可能不存在的属性），取不到就返回空串。
+        /// 数值统一按 mm 取值、不分地区，保证同一文档里可比。
+        /// </summary>
+        private static string GetSizeKey(Element elem)
+        {
+            try
+            {
+                string size = ReadSizeParam(elem, BuiltInParameter.RBS_CALCULATED_SIZE);
+                if (size.Length > 0) return size;
+
+                string diameter = ReadSizeParam(elem, BuiltInParameter.RBS_CURVE_DIAMETER_PARAM);
+                if (diameter.Length > 0) return "D" + diameter;
+
+                string width = ReadSizeParam(elem, BuiltInParameter.RBS_CURVE_WIDTH_PARAM);
+                string height = ReadSizeParam(elem, BuiltInParameter.RBS_CURVE_HEIGHT_PARAM);
+                if (width.Length > 0 || height.Length > 0) return width + "x" + height;
+            }
+            catch (Exception ex)
+            {
+                MEPLogger.Instance.AppendLine($"  [警告] 读取尺寸失败（Id={elem?.Id.IntegerValue}）：{ex.Message}");
+            }
+            return "";
+        }
+
+        private static string ReadSizeParam(Element elem, BuiltInParameter bip)
+        {
+            Parameter p = elem.get_Parameter(bip);
+            if (p == null || !p.HasValue) return "";
+
+            if (p.StorageType == StorageType.Double)
+                return Math.Round(ToMM(p.AsDouble()), 1).ToString(CultureInfo.InvariantCulture);
+
+            string text = p.AsString();
+            if (string.IsNullOrWhiteSpace(text)) text = p.AsValueString();
+            return string.IsNullOrWhiteSpace(text) ? "" : text.Trim();
+        }
+
         // ======================= 取 MEP 元素 =======================
 
+        // 链接拾取过滤器：filterActive=true 时只放行 targetLinkId 这一个链接实例（其余链接的元素点不到）。
+        // AllowElement 宽松、AllowReference 做硬判定（实例 Id + 类别），与平面 TAG 完全一致。
         private class LinkMepSelectionFilter : ISelectionFilter
         {
             private readonly Document _doc;
-            public LinkMepSelectionFilter(Document doc) { _doc = doc; }
+            private readonly ElementId _targetLinkId;
+            private readonly bool _filterActive;
 
-            public bool AllowElement(Element elem) { return elem is RevitLinkInstance; }
+            public LinkMepSelectionFilter(Document doc, ElementId targetLinkId, bool filterActive)
+            {
+                _doc = doc;
+                _targetLinkId = targetLinkId ?? ElementId.InvalidElementId;
+                _filterActive = filterActive
+                    && _targetLinkId.IntegerValue != ElementId.InvalidElementId.IntegerValue;
+            }
+
+            public bool AllowElement(Element elem)
+            {
+                if (elem == null) return false;
+                if (!_filterActive) return elem is RevitLinkInstance;
+
+                RevitLinkInstance inst = elem as RevitLinkInstance;
+                if (inst != null) return inst.Id.IntegerValue == _targetLinkId.IntegerValue;
+                return true;   // 兜底：交给 AllowReference 复核
+            }
 
             public bool AllowReference(Reference reference, XYZ position)
             {
+                if (reference == null) return false;
+
+                // 硬拦：不是锁定的那个链接实例，直接拒绝
+                if (_filterActive && reference.ElementId.IntegerValue != _targetLinkId.IntegerValue) return false;
+
                 RevitLinkInstance inst = _doc.GetElement(reference.ElementId) as RevitLinkInstance;
                 Document linkDoc = inst == null ? null : inst.GetLinkDocument();
                 if (linkDoc == null) return false;
+
+                if (reference.LinkedElementId == null ||
+                    reference.LinkedElementId.IntegerValue == ElementId.InvalidElementId.IntegerValue) return false;
 
                 Element e = linkDoc.GetElement(reference.LinkedElementId);
                 return e is Duct || e is Pipe || e is CableTray;
@@ -395,7 +510,9 @@ namespace MEPTools.MEPGroupTag
                     Ref = new Reference(elem),
                     P0 = lc.Curve.GetEndPoint(0),
                     P1 = lc.Curve.GetEndPoint(1),
-                    TagCategory = cat
+                    TagCategory = cat,
+                    SystemKey = GetSystemKey(elem),
+                    SizeKey = GetSizeKey(elem)
                 });
             }
 
@@ -409,42 +526,92 @@ namespace MEPTools.MEPGroupTag
                 return result;
             }
 
-            // ② 没有预选：提示在 LINK 里拾取（与平面 TAG 一致的做法）
-            InfoCenterTip.Show("请先选中立管；或在 LINK 中拾取风管/管道/桥架，按空格键完成。");
+            // ② 没有预选：先在图面拾取一批链接元素（不限定链接），返回后按归属链接个数判定是否弹窗（口径甲）
+            InfoCenterTip.Show("请在 LINK 中拾取风管/管道/桥架（可多选，按空格完成）。");
+            IList<Reference> refs;
             try
             {
                 using (var finisher = new SpaceKeyFinisher())
                 {
                     finisher.Enable();
-                    IList<Reference> refs = uiDoc.Selection.PickObjects(
-                        ObjectType.LinkedElement, new LinkMepSelectionFilter(doc), "请选择 LINK 中的风管/管道/桥架，按空格完成");
-
-                    foreach (Reference reference in refs)
-                    {
-                        RevitLinkInstance inst = doc.GetElement(reference.ElementId) as RevitLinkInstance;
-                        if (inst == null || reference.LinkedElementId == ElementId.InvalidElementId) continue;
-
-                        Document linkDoc = inst.GetLinkDocument();
-                        Element linkedElem = linkDoc?.GetElement(reference.LinkedElementId);
-                        BuiltInCategory cat = GetTagCategory(linkedElem);
-                        if (cat == BuiltInCategory.INVALID) continue;
-
-                        LocationCurve lc = linkedElem.Location as LocationCurve;
-                        if (lc == null || lc.Curve == null) continue;
-
-                        Transform tf = inst.GetTotalTransform();
-                        result.Add(new RawMep
-                        {
-                            Elem = linkedElem,
-                            Ref = reference,
-                            P0 = tf.OfPoint(lc.Curve.GetEndPoint(0)),
-                            P1 = tf.OfPoint(lc.Curve.GetEndPoint(1)),
-                            TagCategory = cat
-                        });
-                    }
+                    refs = uiDoc.Selection.PickObjects(
+                        ObjectType.LinkedElement,
+                        new LinkMepSelectionFilter(doc, ElementId.InvalidElementId, false),
+                        LinkGateResult.DefaultPickPrompt);
                 }
             }
-            catch (Autodesk.Revit.Exceptions.OperationCanceledException) { }
+            catch (Autodesk.Revit.Exceptions.OperationCanceledException)
+            {
+                return result;
+            }
+
+            // 拾取后门禁：按这批 Reference 命中的链接实例个数决定锁定策略；用户取消 → 返回空表退出
+            LinkGateResult linkGate = LinkGate.ResolveAfterPicked(uiDoc, "立管 TAG", refs);
+            if (linkGate == null || !linkGate.Proceed)
+            {
+                logger.AppendLine("  [链接门禁] 用户取消选择链接，命令结束。");
+                return result;
+            }
+
+            // 选完链接之后链接被卸载/关闭：提前拦住，不进入解析
+            if (linkGate.FilterActive && !LinkGate.IsLinkUsable(doc, linkGate.FilterLinkInstanceId))
+            {
+                InfoCenterTip.Show("目标链接已卸载或已关闭，请重新运行命令。");
+                return result;
+            }
+
+            // 锁定之后不丢旧结果：只把不属于锁定链接的拾取项筛掉，剩下的直接进排版
+            IList<Reference> scoped = LinkGate.FilterRefsToLockedLink(doc, refs, linkGate);
+
+            // 兜底：第一轮拾取里一个都不属于锁定链接（选错了链接）→ 才在锁定链接内补拾一次
+            if (linkGate.FilterActive && scoped.Count == 0)
+            {
+                logger.AppendLine("  → 第一轮拾取里没有属于锁定链接的元素，改为在锁定链接内补拾一次");
+                IList<Reference> repicked = LinkGate.RepickInLockedLink(uiDoc, linkGate,
+                    id => new LinkMepSelectionFilter(doc, id, true));
+
+                // ESC 视为主动放弃本次排版：直接收工，不动模型
+                if (repicked == null || repicked.Count == 0)
+                {
+                    logger.AppendLine("  → 补拾被取消，命令结束，未做任何修改。");
+                    InfoCenterTip.Show("已取消拾取，本次未做任何修改。");
+                    return result;
+                }
+
+                scoped = LinkGate.FilterRefsToLockedLink(doc, repicked, linkGate);
+            }
+
+            foreach (Reference reference in scoped)
+            {
+                RevitLinkInstance inst = doc.GetElement(reference.ElementId) as RevitLinkInstance;
+                if (inst == null || reference.LinkedElementId == ElementId.InvalidElementId) continue;
+
+                Document linkDoc = inst.GetLinkDocument();
+                Element linkedElem = linkDoc?.GetElement(reference.LinkedElementId);
+                BuiltInCategory cat = GetTagCategory(linkedElem);
+                if (cat == BuiltInCategory.INVALID) continue;
+
+                LocationCurve lc = linkedElem.Location as LocationCurve;
+                if (lc == null || lc.Curve == null) continue;
+
+                Transform tf = inst.GetTotalTransform();
+                result.Add(new RawMep
+                {
+                    Elem = linkedElem,
+                    Ref = reference,
+                    P0 = tf.OfPoint(lc.Curve.GetEndPoint(0)),
+                    P1 = tf.OfPoint(lc.Curve.GetEndPoint(1)),
+                    TagCategory = cat,
+                    SystemKey = GetSystemKey(linkedElem),
+                    SizeKey = GetSizeKey(linkedElem)
+                });
+            }
+
+            if (result.Count == 0 && linkGate.FilterActive)
+            {
+                logger.AppendLine($"  [提示] 锁定的链接「{linkGate.FilterLinkLabel}」里没有可用的风管 / 管道 / 桥架。");
+                InfoCenterTip.Show($"锁定的「{linkGate.FilterLinkLabel}」里没有拾取到风管 / 管道 / 桥架，请重跑命令并重新拾取。");
+            }
 
             return result;
         }
@@ -505,13 +672,14 @@ namespace MEPTools.MEPGroupTag
             return result;
         }
 
-        // ======================= 垂直判定 + 同类别同 XY 聚类 =======================
+        // ======================= 垂直判定 + 同类别/同系统/同尺寸/同 XY 聚类 =======================
 
         private static List<RiserItem> BuildRisers(List<RawMep> verticalMeps, double xyTol, MEPLogger logger)
         {
             var risers = new List<RiserItem>();
             logger.AppendLine("");
-            logger.AppendLine("========== 同类别 + 同 XY 聚类（分段合并） ==========");
+            logger.AppendLine("========== 同类别 + 同系统 + 同尺寸 + 同 XY 聚类（分段合并） ==========");
+            logger.AppendLine("  合并条件：类别相同 + 系统名相同 + 尺寸相同 + 平面距离 ≤ 容差（系统/尺寸取不到时视为相同）");
 
             foreach (RawMep p in verticalMeps.OrderBy(x => Math.Min(x.P0.Z, x.P1.Z)))
             {
@@ -521,14 +689,29 @@ namespace MEPTools.MEPGroupTag
                 double zMax = Math.Max(p.P0.Z, p.P1.Z);
 
                 RiserItem hit = null;
+                RiserItem samePosButDifferent = null;   // 同一位置但系统/尺寸不同：只用于日志解释为什么没合并
+
                 foreach (RiserItem r in risers)
                 {
-                    // 不同类别（风管/管道/桥架）绝不合并且一根，避免相邻不同专业立管被吞
+                    // ① 不同类别（风管/管道/桥架）绝不合并且一根，避免相邻不同专业立管被吞
                     if (r.TagCategory != p.TagCategory) continue;
 
+                    // ② 平面位置必须落在容差内（原来唯一的条件）
                     double ddx = r.AxisXY.X - cx;
                     double ddy = r.AxisXY.Y - cy;
-                    if (Math.Sqrt(ddx * ddx + ddy * ddy) <= xyTol) { hit = r; break; }
+                    if (Math.Sqrt(ddx * ddx + ddy * ddy) > xyTol) continue;
+
+                    // ③ 系统必须一致：管井里同位置上下换专业（给水→排水、强电桥架→弱电桥架）是两根不同的管，
+                    //    并成一根会把上层那根 Tag 静默丢掉。两边都取不到系统名（空串）时视为一致。
+                    // ④ 尺寸必须一致：上下换管径（DN150→DN100）同理。
+                    if (!SameMergeKey(r.SystemKey, p.SystemKey) || !SameMergeKey(r.SizeKey, p.SizeKey))
+                    {
+                        if (samePosButDifferent == null) samePosButDifferent = r;
+                        continue;
+                    }
+
+                    hit = r;
+                    break;
                 }
 
                 if (hit == null)
@@ -538,18 +721,28 @@ namespace MEPTools.MEPGroupTag
                         Host = p.Elem,
                         HostRef = p.Ref,
                         AxisXY = new XYZ(cx, cy, 0),
-                        TagCategory = p.TagCategory
+                        TagCategory = p.TagCategory,
+                        SystemKey = p.SystemKey,
+                        SizeKey = p.SizeKey
                     };
                     risers.Add(hit);
                     logger.AppendLine(
                         $"  [新立管] {CategoryLabel(p.TagCategory)} 宿主 Id={p.Elem.Id.IntegerValue} " +
-                        $"位置=({ToMM(cx):F1}, {ToMM(cy):F1}) Z=[{ToMM(zMin):F0}, {ToMM(zMax):F0}]");
+                        $"位置=({ToMM(cx):F1}, {ToMM(cy):F1}) Z=[{ToMM(zMin):F0}, {ToMM(zMax):F0}] " +
+                        $"系统={ShowKey(p.SystemKey)} 尺寸={ShowKey(p.SizeKey)}");
+
+                    // 同位置但系统/尺寸对不上：说明这里真有两根不同的立管，各自出一个 Tag
+                    if (samePosButDifferent != null)
+                        logger.AppendLine(
+                            $"  [分立] 同位置已存在立管 Id={samePosButDifferent.Host.Id.IntegerValue} " +
+                            $"（系统={ShowKey(samePosButDifferent.SystemKey)} 尺寸={ShowKey(samePosButDifferent.SizeKey)}），" +
+                            "与本次" + $"（系统={ShowKey(p.SystemKey)} 尺寸={ShowKey(p.SizeKey)}）不同 → 各出一根 Tag，不合并");
                 }
                 else
                 {
                     logger.AppendLine(
                         $"  [合并] {CategoryLabel(p.TagCategory)} Id={p.Elem.Id.IntegerValue} " +
-                        $"Z=[{ToMM(zMin):F0}, {ToMM(zMax):F0}] 并入宿主 Id={hit.Host.Id.IntegerValue}（同类别同平面位置）");
+                        $"Z=[{ToMM(zMin):F0}, {ToMM(zMax):F0}] 并入宿主 Id={hit.Host.Id.IntegerValue}（同类别同系统同尺寸同平面位置）");
                 }
 
                 hit.SegmentIds.Add(p.Elem.Id);
@@ -586,15 +779,19 @@ namespace MEPTools.MEPGroupTag
             return dict;
         }
 
-        /// <summary>平面 TAG 里该类别的「主行族」配置值（PIPE 兼容新键 MainMEPTag）</summary>
+        /// <summary>平面 TAG 里该类别的「主行族」配置值（PIPE 与 DUCT / TRAY 同口径）</summary>
         private static string GetPlanMainTagName(BuiltInCategory cat, GroupTagConfig planCfg)
         {
             if (cat == BuiltInCategory.OST_DuctTags) return planCfg.MainDuctTagSymName;
             if (cat == BuiltInCategory.OST_CableTrayTags) return planCfg.MainTrayTagSymName;
 
-            string alias = MEPConfig.GetString("TagGroup.MainMEPTag", "");
-            if (!string.IsNullOrWhiteSpace(alias)) return alias.Trim();
-            return planCfg.MainPipeTagSymName;
+            // PIPE 以前优先读旧键 TagGroup.MainMEPTag，而 GroupTagConfig 现在只写 TagGroup.MainPipeTag，
+            // 老配置里残留的 MainMEPTag 会盖掉用户刚在「TAG排版设置」里改的管道族。
+            // 改成与 DUCT / TRAY 同口径：先取平面设置里的 PIPE 主行族，旧键只做兜底。
+            if (!string.IsNullOrWhiteSpace(planCfg.MainPipeTagSymName)) return planCfg.MainPipeTagSymName;
+
+            string legacy = MEPConfig.GetString("TagGroup.MainMEPTag", "");
+            return string.IsNullOrWhiteSpace(legacy) ? "" : legacy.Trim();
         }
 
         /// <summary>

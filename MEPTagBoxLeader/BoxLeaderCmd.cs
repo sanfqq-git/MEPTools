@@ -18,7 +18,8 @@ namespace MEPTools.BoxLeader
     /// 方形引线：选择一根或多根 MEP（本图预选 / LINK 框选），按整组外包盒生成闭合矩形框 + 两段式引线。
     /// u = 管线走向，v = 平面内垂直于走向；长边 L = D + 2·EQ 沿 v 包住整排，短边 W 沿 u 为总窄带宽。
     /// 引线接垂直于管线的侧边：先点 P1 生成 P3→P1 桩线预览，再点 P2 生成 P1→P2 尾线。
-    /// 点 P2 时默认为正交：落点吸附到过 P1 的水平 / 垂直方向；按住 Shift 取消正交，取自由方向。
+    /// 点 P2 时 P2 取用户的点击点本身（不吸附）；默认正交是指沿桩线方向微调折点 P1，
+    /// 使 P1P2 尾线段严格水平或垂直；按住 Shift 取消正交，折点不动、尾线按点击方向走。
     ///
     /// 配置（MEPTools.config，前缀 Leader.*）：
     ///   Leader.W / Leader.EQ / Leader.LineStyle      几何与线样式
@@ -36,6 +37,9 @@ namespace MEPTools.BoxLeader
         //       避免用户误调导致立管误判 / 零长线漏判。
         private const double VerticalDegenerateTol = 1e-6;   // ≈0.0003 mm，平面投影小于此值视为立管
         private const double SizeDegenerateTol     = 1e-9;   // ≈0.0000003 mm，尺寸小于此值视为包围盒退化
+        private const double StubMinLenTol         = 1.0 / 304.8;  // 1 mm，折点微调后桩线的最短保留长度
+        private const double CurveDegenerateTol    = 1e-9;   // 两端点距离小于此值视为零长线
+        private const double AxisDegenerateTol     = 1e-6;   // 桩线方向在某个视图轴向的分量小于此值，视为该轴向不可解
 
         // ======================= 配置键（集中一处，便于热重载清缓存） =======================
         private static class K
@@ -233,6 +237,7 @@ namespace MEPTools.BoxLeader
 
                 // 事务一：方框 4 边 + 引线桩线 P3→P1（单段，垂直 MEP），先提交给用户看效果
                 int created = 0;
+                DetailCurve stubCurve = null;   // 桩线句柄：P2 阶段微调折点时要改它的端点
                 using (Transaction t = new Transaction(doc, MEPConfig.GetString(K.TxnBox, DefTxnBox)))
                 {
                     t.Start();
@@ -241,32 +246,61 @@ namespace MEPTools.BoxLeader
                     created += CreateDetailCurve(doc, activeView, planeZ, "框边侧边other", otherLo, otherHi, lineStyle);
                     created += CreateDetailCurve(doc, activeView, planeZ, "框边上横", attachHi, otherHi, lineStyle);
                     created += CreateDetailCurve(doc, activeView, planeZ, "框边侧边attach", attachLo, attachHi, lineStyle);
-                    created += CreateDetailCurve(doc, activeView, planeZ, "引线P3-P1", p3, p1, lineStyle);
+                    created += CreateDetailCurveEx(doc, activeView, planeZ, "引线P3-P1", p3, p1, lineStyle, out stubCurve);
 
                     t.Commit();
                 }
 
-                // 8. 再点 P2：生成尾线段 P1→P2；用户取消则保留已生成的框与 stub（刻意设计）
-                //    默认正交：落点吸附到过 P1 的水平 / 垂直方向（类似 CAD 正交）
-                //    按住 Shift = 自由方向，不做吸附
+                // 8. 再点 P2：P2 取用户点击点本身（不做吸附），正交改为沿桩线方向微调折点 P1
+                //    默认正交：折点 P1 沿桩线方向（v）滑动到与 P2 对齐的位置，使 P1P2 严格水平或垂直；
+                //    P1 只允许沿 v 动 —— 沿 u 动会带着框沿管线滑动，破坏“P1 定位框与管的关系”。
+                //    按住 Shift = 自由模式：折点不动，尾线按点击方向直接走。
+                //    用户取消 P2 则保留已生成的框与桩线（刻意设计）
                 XYZ p2;
+                XYZ p1Bend = p1;                 // 尾线起点（折点），正交模式下可能被微调
                 bool tailCreated = false;
                 try
                 {
                     XYZ p2Raw = uiDoc.Selection.PickPoint(MEPConfig.GetString(K.PromptP2, DefPromptP2));
+                    p2 = p2Raw;                  // P2 恒等于点击点，不再吸附
 
                     bool freeMode = IsShiftDown();
-                    p2 = freeMode ? p2Raw : SnapToOrtho(p2Raw, p1, activeView);
-
                     if (freeMode)
-                        MEPLogger.Instance.AppendLine($"[自由] 按住 Shift：P2 {FmtXYZ(p2Raw)}，跳过正交吸附。");
+                    {
+                        MEPLogger.Instance.AppendLine(
+                            $"[自由] 按住 Shift：P2 {FmtXYZ(p2)}，折点 P1 不动、尾线走自由方向。");
+                    }
+                    else if (TryFitBendPoint(p1, p2, v, activeView, p3,
+                             out XYZ bend, out string axisName, out string rejectReason))
+                    {
+                        p1Bend = bend;
+                        MEPLogger.Instance.AppendLine(
+                            $"[正交] P2 保持 {FmtXYZ(p2)}，折点 P1 {FmtXYZ(p1)} → {FmtXYZ(p1Bend)}（尾线轴向：{axisName}），" +
+                            $"桩线 {ToMM(p1.DistanceTo(p3)):F1} → {ToMM(p1Bend.DistanceTo(p3)):F1} mm。");
+                    }
                     else
-                        MEPLogger.Instance.AppendLine($"[正交] P2 {FmtXYZ(p2Raw)} → 吸附 {FmtXYZ(p2)}");
+                    {
+                        // 折点挪不动（桩线会反向 / 退化 / 轴向不可解）：退回吸附 P2，保证仍出一个正交引线
+                        p2 = SnapToOrtho(p2Raw, p1, activeView);
+                        MEPLogger.Instance.AppendLine(
+                            $"[回退] {rejectReason}，改为吸附 P2 {FmtXYZ(p2Raw)} → {FmtXYZ(p2)}，折点保持不动。");
+                    }
 
                     using (Transaction t2 = new Transaction(doc, MEPConfig.GetString(K.TxnTail, DefTxnTail)))
                     {
                         t2.Start();
-                        created += CreateDetailCurve(doc, activeView, planeZ, "引线P1-P2", p1, p2, lineStyle);
+
+                        // 桩线端点必须先同步到新折点，否则尾线会和桩线错开
+                        if (p1Bend.DistanceTo(p1) > CurveDegenerateTol &&
+                            !UpdateStubEnd(doc, activeView, planeZ, stubCurve, p3, p1Bend))
+                        {
+                            p1Bend = p1;
+                            p2 = SnapToOrtho(p2, p1, activeView);
+                            MEPLogger.Instance.AppendLine(
+                                $"[回退] 桩线未能同步到新折点，折点复位、尾线改为吸附 P2 → {FmtXYZ(p2)}。");
+                        }
+
+                        created += CreateDetailCurve(doc, activeView, planeZ, "引线P1-P2", p1Bend, p2, lineStyle);
                         t2.Commit();
                         tailCreated = true;
                     }
@@ -676,12 +710,21 @@ namespace MEPTools.BoxLeader
         private static int CreateDetailCurve(Document doc, View view, double planeZ, string label,
             XYZ p1, XYZ p2, GraphicsStyle lineStyle)
         {
+            return CreateDetailCurveEx(doc, view, planeZ, label, p1, p2, lineStyle, out _);
+        }
+
+        /// <summary>同上，额外把生成的详图线带出来（桩线阶段要回头改端点）。</summary>
+        private static int CreateDetailCurveEx(Document doc, View view, double planeZ, string label,
+            XYZ p1, XYZ p2, GraphicsStyle lineStyle, out DetailCurve curve)
+        {
+            curve = null;
+
             // 详图线必须落在视图平面内：统一贴到平面 Z，避免 "Curve must be in the plane"
             XYZ a = new XYZ(p1.X, p1.Y, planeZ);
             XYZ b = new XYZ(p2.X, p2.Y, planeZ);
 
             double len = a.DistanceTo(b);
-            if (len < 1e-9)
+            if (len < CurveDegenerateTol)
             {
                 MEPLogger.Instance.AppendLine($"[跳过] {label}：两端点重合，长度 {ToMM(len):F3} mm。");
                 return 0;
@@ -702,6 +745,7 @@ namespace MEPTools.BoxLeader
                 }
 
                 MEPLogger.Instance.AppendLine($"[建线] {label}，长度 {ToMM(len):F1} mm。");
+                curve = dc;
                 return 1;
             }
             catch (Exception ex)
@@ -750,6 +794,141 @@ namespace MEPTools.BoxLeader
             return Math.Abs(alongRight) >= Math.Abs(alongUp)
                 ? anchor + right.Multiply(alongRight)
                 : anchor + up.Multiply(alongUp);
+        }
+
+        /// <summary>
+        /// 默认正交模式下的“折点微调”：P2 保持不动，把折点 P1 沿桩线方向（v）滑到某个位置，
+        /// 使 P1→P2 严格平行于视图右向或视图上向。
+        ///
+        /// 数学：P1' = P1 + t·v，要求 (P2 − P1 − t·v) 在某一根视图轴上的分量为 0。
+        ///   · 尾线水平（平行 right）→ 吃掉 up 分量：t = (Δ·up)    / (v·up)
+        ///   · 尾线垂直（平行 up）  → 吃掉 right 分量：t = (Δ·right) / (v·right)
+        /// 两个候选都算，取 |t| 小的那个：折点位移最小，也最接近用户原本的意图方向。
+        /// 某一个分母趋近 0（桩线几乎平行于那根轴）时该候选自动失效，不会算出天文数字位移。
+        ///
+        /// 返回 false 表示这个落点无法沿桩线微调，调用方应回退到吸附 P2。
+        /// </summary>
+        private static bool TryFitBendPoint(XYZ p1, XYZ p2, XYZ v, View view, XYZ p3,
+            out XYZ p1New, out string axisName, out string rejectReason)
+        {
+            p1New = p1;
+            axisName = null;
+            rejectReason = null;
+
+            XYZ right = view.RightDirection;
+            XYZ up = view.UpDirection;
+            XYZ viewDir = view.ViewDirection;
+
+            // P2 先压回视图平面，再求相对 P1 的平面内偏移
+            double offPlane = (p2 - p1).DotProduct(viewDir);
+            XYZ d = (p2 - viewDir.Multiply(offPlane)) - p1;
+
+            double vRight = v.DotProduct(right);
+            double vUp = v.DotProduct(up);
+
+            double bestT = 0.0;
+            bool hasBest = false;
+            XYZ bestPt = p1;
+            string bestAxis = null;
+
+            // 候选一：尾线平行视图右向
+            if (Math.Abs(vUp) > AxisDegenerateTol)
+            {
+                double t = d.DotProduct(up) / vUp;
+                if (!hasBest || Math.Abs(t) < Math.Abs(bestT))
+                {
+                    bestT = t;
+                    hasBest = true;
+                    bestPt = p1 + v.Multiply(t);
+                    bestAxis = "水平（平行视图右向）";
+                }
+            }
+
+            // 候选二：尾线平行视图上向
+            if (Math.Abs(vRight) > AxisDegenerateTol)
+            {
+                double t = d.DotProduct(right) / vRight;
+                if (!hasBest || Math.Abs(t) < Math.Abs(bestT))
+                {
+                    bestT = t;
+                    hasBest = true;
+                    bestPt = p1 + v.Multiply(t);
+                    bestAxis = "垂直（平行视图上向）";
+                }
+            }
+
+            if (!hasBest)
+            {
+                rejectReason = "桩线方向与视图两轴都重合，折点无解";
+                return false;
+            }
+
+            // 桩线必须仍在 P3 外侧：方向不能反转，长度不能退化
+            XYZ oldVec = p1 - p3;
+            XYZ newVec = bestPt - p3;
+            double newLen = newVec.GetLength();
+
+            if (newLen < StubMinLenTol)
+            {
+                rejectReason = $"微调后桩线只剩 {ToMM(newLen):F1} mm";
+                return false;
+            }
+            if (oldVec.GetLength() > CurveDegenerateTol && newVec.DotProduct(oldVec) <= 0)
+            {
+                rejectReason = "微调后折点越过框角，桩线会反向穿进框里";
+                return false;
+            }
+
+            p1New = bestPt;
+            axisName = bestAxis;
+            return true;
+        }
+
+        /// <summary>
+        /// 折点微调后同步桩线端点：P3 不动，只把 P1 侧端点挪到新折点。
+        /// 先尝试原地改几何（元素 Id 不变）；失败再“删旧建新”。
+        /// 返回 false 表示桩线同步不了，调用方必须把折点复位，否则会出现错开的断头线。
+        /// </summary>
+        private static bool UpdateStubEnd(Document doc, View view, double planeZ,
+            DetailCurve stub, XYZ p3, XYZ p1New)
+        {
+            if (stub == null)
+            {
+                MEPLogger.Instance.AppendLine("[警告] 未拿到桩线句柄，无法同步端点。");
+                return false;
+            }
+
+            XYZ a = new XYZ(p3.X, p3.Y, planeZ);
+            XYZ b = new XYZ(p1New.X, p1New.Y, planeZ);
+            double len = a.DistanceTo(b);
+            if (len < StubMinLenTol)
+            {
+                MEPLogger.Instance.AppendLine($"[警告] 新桩线长度 {ToMM(len):F1} mm 不足 1 mm，放弃同步。");
+                return false;
+            }
+
+            try
+            {
+                stub.SetGeometryCurve(Line.CreateBound(a, b), false);
+                MEPLogger.Instance.AppendLine($"[改线] 桩线端点已同步到新折点，长度 {ToMM(len):F1} mm。");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                MEPLogger.Instance.AppendLine($"[警告] 桩线原地改几何失败：{ex.Message}，改为删旧建新。");
+            }
+
+            try
+            {
+                GraphicsStyle style = stub.LineStyle as GraphicsStyle;
+                doc.Delete(stub.Id);
+                return CreateDetailCurveEx(doc, view, planeZ, "引线P3-P1(重建)", p3, p1New, style, out _) > 0;
+            }
+            catch (Exception ex)
+            {
+                MEPLogger.Instance.AppendLine($"[错误] 桩线重建失败：{ex.Message}");
+                return false;
+            }
         }
 
         // ======================= 小工具 =======================
