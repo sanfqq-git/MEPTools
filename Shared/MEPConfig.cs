@@ -66,7 +66,7 @@ namespace MEPTools.Shared
             new KeyValuePair<string,string>("Leader.EQ",                       "50"),
             new KeyValuePair<string,string>("Leader.LineStyle",                ""),
             new KeyValuePair<string,string>("Leader.PickPrompt.P1",            "请点击引线落点 P1"),
-            new KeyValuePair<string,string>("Leader.PickPrompt.P2",            "请点击引线外端点 P2"),
+            new KeyValuePair<string,string>("Leader.PickPrompt.P2",            "请点击引线外端点 P2（默认正交：只能水平/垂直，按住 Shift 为自由方向）"),
             new KeyValuePair<string,string>("Leader.PickPrompt.Link",          "请框选 LINK 中的 MEP 元素，按空格结束"),
             new KeyValuePair<string,string>("Leader.Tip.PickLink",             "请框选 LINK 文件中的多个 MEP 元素，按空格结束。"),
             new KeyValuePair<string,string>("Leader.Msg.View.Unsupported",     "当前视图不支持方形引线，请在楼层平面 / 结构平面 / 天花板平面 / 工程平面中运行。"),

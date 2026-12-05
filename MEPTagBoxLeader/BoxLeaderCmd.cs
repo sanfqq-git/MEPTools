@@ -18,6 +18,7 @@ namespace MEPTools.BoxLeader
     /// 方形引线：选择一根或多根 MEP（本图预选 / LINK 框选），按整组外包盒生成闭合矩形框 + 两段式引线。
     /// u = 管线走向，v = 平面内垂直于走向；长边 L = D + 2·EQ 沿 v 包住整排，短边 W 沿 u 为总窄带宽。
     /// 引线接垂直于管线的侧边：先点 P1 生成 P3→P1 桩线预览，再点 P2 生成 P1→P2 尾线。
+    /// 点 P2 时默认为正交：落点吸附到过 P1 的水平 / 垂直方向；按住 Shift 取消正交，取自由方向。
     ///
     /// 配置（MEPTools.config，前缀 Leader.*）：
     ///   Leader.W / Leader.EQ / Leader.LineStyle      几何与线样式
@@ -246,11 +247,22 @@ namespace MEPTools.BoxLeader
                 }
 
                 // 8. 再点 P2：生成尾线段 P1→P2；用户取消则保留已生成的框与 stub（刻意设计）
+                //    默认正交：落点吸附到过 P1 的水平 / 垂直方向（类似 CAD 正交）
+                //    按住 Shift = 自由方向，不做吸附
                 XYZ p2;
                 bool tailCreated = false;
                 try
                 {
-                    p2 = uiDoc.Selection.PickPoint(MEPConfig.GetString(K.PromptP2, DefPromptP2));
+                    XYZ p2Raw = uiDoc.Selection.PickPoint(MEPConfig.GetString(K.PromptP2, DefPromptP2));
+
+                    bool freeMode = IsShiftDown();
+                    p2 = freeMode ? p2Raw : SnapToOrtho(p2Raw, p1, activeView);
+
+                    if (freeMode)
+                        MEPLogger.Instance.AppendLine($"[自由] 按住 Shift：P2 {FmtXYZ(p2Raw)}，跳过正交吸附。");
+                    else
+                        MEPLogger.Instance.AppendLine($"[正交] P2 {FmtXYZ(p2Raw)} → 吸附 {FmtXYZ(p2)}");
+
                     using (Transaction t2 = new Transaction(doc, MEPConfig.GetString(K.TxnTail, DefTxnTail)))
                     {
                         t2.Start();
@@ -698,6 +710,46 @@ namespace MEPTools.BoxLeader
                 MEPLogger.Instance.LogException("CreateDetailCurve." + label, ex);
                 return 0;
             }
+        }
+
+        // ======================= 正交辅助 =======================
+
+        /// <summary>当前是否按住 Shift（正交辅助键）。</summary>
+        private static bool IsShiftDown()
+        {
+            try
+            {
+                return (System.Windows.Forms.Control.ModifierKeys & System.Windows.Forms.Keys.Shift)
+                       == System.Windows.Forms.Keys.Shift;
+            }
+            catch
+            {
+                return false;
+            }
+        }
+
+        /// <summary>
+        /// 以 anchor 为基点，把 raw 吸附到视图平面的“水平”（沿视图右向）或“垂直”（沿视图上向）方向，
+        /// 取偏移量更大的那根轴，等效 CAD 的正交模式。
+        /// 返回结果与 anchor 处于同一视图平面内，方向严格水平或垂直。
+        /// </summary>
+        private static XYZ SnapToOrtho(XYZ raw, XYZ anchor, View view)
+        {
+            XYZ right = view.RightDirection;
+            XYZ up = view.UpDirection;
+            XYZ viewDir = view.ViewDirection;
+
+            // 去掉垂直于视图平面的分量，保证吸附结果仍落在视图平面内
+            double offPlane = (raw - anchor).DotProduct(viewDir);
+            XYZ flat = raw - viewDir.Multiply(offPlane);
+
+            XYZ d = flat - anchor;
+            double alongRight = d.DotProduct(right);
+            double alongUp = d.DotProduct(up);
+
+            return Math.Abs(alongRight) >= Math.Abs(alongUp)
+                ? anchor + right.Multiply(alongRight)
+                : anchor + up.Multiply(alongUp);
         }
 
         // ======================= 小工具 =======================
