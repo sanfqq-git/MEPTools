@@ -205,9 +205,12 @@ namespace MEPTools.BoxLeader
                 double uAttach = p1U;                                   // 接引线侧边的 u（过 P1）
                 double uOther = sideNegU ? p1U + wFt : p1U - wFt;       // 另一侧边，向 MEP 中心偏 W
 
-                // 由 (u 标量, v 标量) 还原到世界平面坐标
-                XYZ Pt(double su, double sv) =>
-                    groupCenter + u.Multiply(su - groupCu) + v.Multiply(sv - groupCv);
+                // 由 (u 标量, v 标量) 还原到世界平面坐标。
+                // 必须直接用正交基还原：u、v 是平面内单位正交向量，u*su + v*sv 即精确解。
+                // 不能拿 groupCenter 当锚点——groupCv 取的是 v 向极值中点，与 groupCenter 的 v 分量
+                // 不是同一个点，相减会留下 (groupCenter·v − groupCv) 的固定偏移，
+                // 表现为整个框横向平移（实测 25mm，框边距变成一侧 25、一侧 75）。
+                XYZ Pt(double su, double sv) => u.Multiply(su) + v.Multiply(sv);
 
                 XYZ attachLo = Pt(uAttach, vLo);
                 XYZ attachHi = Pt(uAttach, vHi);
@@ -425,12 +428,12 @@ namespace MEPTools.BoxLeader
         private static bool IsSupportedPlanView(View view)
         {
             if (view == null || view.IsTemplate) return false;
+            // Revit 2022 没有 ViewType.StructuralPlan：结构平面在 API 里同样是 FloorPlan（靠 Discipline 区分）
             switch (view.ViewType)
             {
-                case ViewType.FloorPlan:
-                case ViewType.StructuralPlan:
-                case ViewType.CeilingPlan:
-                case ViewType.EngineeringPlan:
+                case ViewType.FloorPlan:        // 楼层平面 / 结构平面
+                case ViewType.CeilingPlan:      // 天花板平面
+                case ViewType.EngineeringPlan:  // 工程平面
                     return true;
                 default:
                     return false;
@@ -606,18 +609,48 @@ namespace MEPTools.BoxLeader
         private static GraphicsStyle ResolveLineStyle(Document doc, string styleName)
         {
             if (string.IsNullOrWhiteSpace(styleName)) return null;
+            string target = styleName.Trim();
 
-            // 按名称匹配 Projection 类型的线样式（GraphicsStyle）；Cut 为剖切线，不参与匹配
+            // 优先在“线样式”范围内取：对象样式 → 线（OST_Lines）的子类别。
+            // 类别/子类别的图形样式可能存在同名项，先按线样式精确取，避免套错样式。
+            GraphicsStyle fromLines = FindLineStyleInLinesCategory(doc, target);
+            if (fromLines != null) return fromLines;
+
+            // 兜底：全文档按名称匹配 Projection 类型的线样式（原逻辑，保持兼容）
             foreach (GraphicsStyle gs in new FilteredElementCollector(doc)
                 .OfClass(typeof(GraphicsStyle))
                 .Cast<GraphicsStyle>())
             {
                 if (gs.GraphicsStyleType != GraphicsStyleType.Projection) continue;
-                if (string.Equals(gs.Name, styleName.Trim(), StringComparison.OrdinalIgnoreCase))
+                if (string.Equals(gs.Name, target, StringComparison.OrdinalIgnoreCase))
                     return gs;
             }
 
             MEPLogger.Instance.AppendLine($"[警告] 线样式 \"{styleName}\" 未找到，回退默认线样式。");
+            return null;
+        }
+
+        /// <summary>在“对象样式 → 线”的子类别里按名称取 Projection 图形样式；取不到返回 null。</summary>
+        private static GraphicsStyle FindLineStyleInLinesCategory(Document doc, string styleName)
+        {
+            try
+            {
+                Category lines = doc.Settings.Categories.get_Item(BuiltInCategory.OST_Lines);
+                if (lines == null) return null;
+
+                foreach (Category sub in lines.SubCategories)
+                {
+                    if (sub == null) continue;
+                    if (!string.Equals(sub.Name, styleName, StringComparison.OrdinalIgnoreCase)) continue;
+
+                    GraphicsStyle gs = sub.GetGraphicsStyle(GraphicsStyleType.Projection);
+                    if (gs != null) return gs;
+                }
+            }
+            catch
+            {
+                // 取不到就走兜底逻辑
+            }
             return null;
         }
 

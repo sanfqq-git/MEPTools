@@ -59,9 +59,23 @@ namespace MEPTools.Shared
             new KeyValuePair<string,string>("TagGroup.SelectCreatedTags",      "true"),
 
             // ================= BoxLeader：方形引线 =================
+            new KeyValuePair<string,string>("Leader.SessionTitle",             "方形引线"),
+            new KeyValuePair<string,string>("Leader.Txn.Box",                  "方形引线-框与引线桩"),
+            new KeyValuePair<string,string>("Leader.Txn.Tail",                 "方形引线-尾线"),
             new KeyValuePair<string,string>("Leader.W",                        "50"),
             new KeyValuePair<string,string>("Leader.EQ",                       "50"),
             new KeyValuePair<string,string>("Leader.LineStyle",                ""),
+            new KeyValuePair<string,string>("Leader.PickPrompt.P1",            "请点击引线落点 P1"),
+            new KeyValuePair<string,string>("Leader.PickPrompt.P2",            "请点击引线外端点 P2"),
+            new KeyValuePair<string,string>("Leader.PickPrompt.Link",          "请框选 LINK 中的 MEP 元素，按空格结束"),
+            new KeyValuePair<string,string>("Leader.Tip.PickLink",             "请框选 LINK 文件中的多个 MEP 元素，按空格结束。"),
+            new KeyValuePair<string,string>("Leader.Msg.View.Unsupported",     "当前视图不支持方形引线，请在楼层平面 / 结构平面 / 天花板平面 / 工程平面中运行。"),
+            new KeyValuePair<string,string>("Leader.Msg.NoHorizontal",         "所选均为立管（竖向管线），不支持方形引线，请选择水平/斜向管线。"),
+            new KeyValuePair<string,string>("Leader.Msg.SizeZero",             "参考元素尺寸计算失败，请换一组 MEP 重试。"),
+            new KeyValuePair<string,string>("Leader.Msg.WidthZero",            "配置项 Leader.W 必须大于 0（当前 {0}），请修改 MEPTools.config 后重试。"),
+            new KeyValuePair<string,string>("Leader.Msg.NegativeConfig",       "配置项 {0}={1} 无效（需 ≥ 0），已按 0 处理。"),
+            new KeyValuePair<string,string>("Leader.Msg.Failed",               "方形引线生成失败，请查看日志。"),
+            new KeyValuePair<string,string>("Leader.Msg.Done",                 "方形引线已生成（{0} 段）。日志：{1}"),
 
             // ================= ExportLocal：LINK/BIM360 输出到本地 =================
             new KeyValuePair<string,string>("ExportLocal.LinkedSubFolder",      "LinkedModels"),

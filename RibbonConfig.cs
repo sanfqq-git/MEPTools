@@ -64,6 +64,7 @@ namespace MEPTools
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_TagAlignSettings", Text = "标记对齐设置", ToolTip = "设置标记左对齐和堆叠的行距（毫米）", CommandType = typeof(MEPTools.MEPTagAlignLeft.CommandSetting), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_TagLeaderStyle60", Text = "MEPTag60°", ToolTip = "将选中的标记修改引线为60度折线", CommandType = typeof(MEPTools.TagLeaderStyle60.Command), PulldownGroup = "标记与排版" },
                 new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_BoxLeader", Text = "方形引线", ToolTip = "单选一根 MEP（本图或 LINK），沿管线方向生成闭合矩形框并引出 P1-P2 引线", CommandType = typeof(MEPTools.BoxLeader.BoxLeaderCmd), PulldownGroup = "标记与排版" },
+                new ButtonConfig { PanelName = "对齐与标记", Id = "MEPTools.Btn_BoxLeaderSettings", Text = "方形引线设置", ToolTip = "设置方形引线的框厚 W、两端留白 EQ 与引线线样式", CommandType = typeof(MEPTools.BoxLeader.Cmd_BoxLeaderSettings), PulldownGroup = "标记与排版" },
 
                 // ================= 面板3：管理与协同 =================
                 new ButtonConfig { PanelName = "管理与协同", Id = "MEPTools.Btn_LinkElementWallHole", Text = "链接墙洞", ToolTip = "在链接模型上批量创建墙洞", CommandType = typeof(MEPTools.LinkElementWallHole.Command), PulldownGroup = "墙洞工具" },
