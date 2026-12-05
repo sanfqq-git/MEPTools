@@ -46,6 +46,7 @@ namespace MEPTools.FilterCopy.Views
         private RadioButton _rbView;
         private DataGridView _gridSource;
         private DataGridView _gridTarget;
+        private TextBox _txtSourceFilter;
         private TextBox _txtFilter;
         private CheckBox _chkOverride;
         private Button _btnAll;
@@ -55,6 +56,7 @@ namespace MEPTools.FilterCopy.Views
         private Label _countLabel;
         private Label _sourceCountLabel;
         private bool _bindingSources;
+        private bool _sourceIsTemplateMode = true;
         private bool _resolveToActiveView;
 
         /// <summary>选中来源（样板或视图）的 Id；未选为 InvalidElementId。</summary>
@@ -140,8 +142,22 @@ namespace MEPTools.FilterCopy.Views
             layout.RowStyles.Add(new RowStyle(SizeType.AutoSize));
             layout.RowStyles.Add(new RowStyle(SizeType.Percent, 100F));
 
-            _sourceCountLabel = new Label { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(2, 0, 0, 4), Text = "共 0 个" };
-            layout.Controls.Add(_sourceCountLabel, 0, 0);
+            // 筛选框：按名称实时过滤左栏，方便在几十上百个样板/视图里定位来源
+            var lblFilter = new Label { Text = "筛选：", AutoSize = true, Margin = new Padding(0, 6, 4, 0) };
+            _txtSourceFilter = new TextBox { Width = 110, Margin = new Padding(0, 3, 6, 0) };
+            _txtSourceFilter.TextChanged += (s, e) => ApplySourceFilter(false);
+
+            _sourceCountLabel = new Label { AutoSize = true, ForeColor = Color.DimGray, Margin = new Padding(4, 7, 0, 0), Text = "共 0 个" };
+
+            var bar = new FlowLayoutPanel
+            {
+                Dock = DockStyle.Fill, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink,
+                WrapContents = false, Margin = new Padding(0, 0, 0, 4)
+            };
+            bar.Controls.Add(lblFilter);
+            bar.Controls.Add(_txtSourceFilter);
+            bar.Controls.Add(_sourceCountLabel);
+            layout.Controls.Add(bar, 0, 0);
 
             _gridSource = CreateGrid();
             _gridSource.Columns.Add(MakeColumn("名称", "ViewName", 60));
@@ -305,36 +321,78 @@ namespace MEPTools.FilterCopy.Views
                 "来源候选：视图样板 " + _templateRows.Count + " 个，源视图 " + _viewRows.Count + " 个。");
         }
 
-        /// <summary>切换来源方式：重建左栏数据源并刷新右栏（右栏自动排除当前来源）。</summary>
+        /// <summary>切换来源方式：重建左栏数据源（带当前筛选）并刷新右栏（右栏自动排除当前来源）。</summary>
         private void LoadSourceMode(bool templateMode)
         {
+            _sourceIsTemplateMode = templateMode;
             _currentRows = templateMode ? _templateRows : _viewRows;
+
+            // 尽量保留原选中项；没有就选第一行（视图模式优先定位当前活动视图）
+            SourceRow preferred = _currentRows.FirstOrDefault(r => r.ViewId == SelectedSourceId);
+            if (preferred == null && _currentRows.Count > 0)
+            {
+                preferred = _currentRows[0];
+                if (!templateMode)
+                {
+                    SourceRow active = _currentRows.FirstOrDefault(r => r.ViewId == _activeViewId);
+                    if (active != null) preferred = active;
+                }
+            }
+
+            SelectedSourceId = preferred == null ? RevitElementId.InvalidElementId : preferred.ViewId;
+
+            ApplySourceFilter(true);
+        }
+
+        /// <summary>
+        /// 按左栏筛选关键字重建来源绑定列表（子集重建，不隐藏行——绑定列表里隐藏当前行会抛
+        /// CurrencyManager 异常，右栏筛选当初就是踩这个坑改的子集重建）。
+        /// 选中的来源被筛掉时自动落到第一条可见行；一条都不匹配就清空选中，
+        /// 避免出现「列表里看不见、确定时却拿它去复制」的错觉。
+        /// forceReloadTargets：切换来源方式时置 true，保证右栏跟着重建。
+        /// </summary>
+        private void ApplySourceFilter(bool forceReloadTargets)
+        {
+            if (_gridSource == null) return;
+
+            string keyword = _txtSourceFilter == null ? string.Empty : _txtSourceFilter.Text.Trim();
+            bool hasKeyword = !string.IsNullOrEmpty(keyword);
+
+            List<SourceRow> allRows = _currentRows ?? new List<SourceRow>();
+            List<SourceRow> visible = hasKeyword
+                ? allRows.Where(r => MatchesKeyword(r, keyword)).ToList()
+                : allRows;
 
             _bindingSources = true;
             _sourceBinding.RaiseListChangedEvents = false;
             _sourceBinding.Clear();
-            foreach (SourceRow r in _currentRows) _sourceBinding.Add(r);
+            foreach (SourceRow r in visible) _sourceBinding.Add(r);
             _sourceBinding.RaiseListChangedEvents = true;
             _sourceBinding.ResetBindings();
             _bindingSources = false;
 
-            _sourceCountLabel.Text = (templateMode ? "视图样板共 " : "源视图共 ") + _currentRows.Count + " 个";
-
-            // 尽量保留原选中项；没有就选第一行（视图模式优先定位当前活动视图）
-            SourceRow keep = _currentRows.FirstOrDefault(r => r.ViewId == SelectedSourceId);
-            if (keep == null && _currentRows.Count > 0)
+            if (_sourceCountLabel != null)
             {
-                keep = _currentRows[0];
-                if (!templateMode)
-                {
-                    SourceRow active = _currentRows.FirstOrDefault(r => r.ViewId == _activeViewId);
-                    if (active != null) keep = active;
-                }
+                string prefix = _sourceIsTemplateMode ? "视图样板" : "源视图";
+                _sourceCountLabel.Text = hasKeyword
+                    ? prefix + " 显示 " + visible.Count + " / 共 " + allRows.Count + " 个"
+                    : prefix + " 共 " + allRows.Count + " 个";
             }
 
-            SelectedSourceId = keep == null ? RevitElementId.InvalidElementId : keep.ViewId;
+            SourceRow keep = visible.FirstOrDefault(r => r.ViewId == SelectedSourceId) ?? visible.FirstOrDefault();
+            RevitElementId keepId = keep == null ? RevitElementId.InvalidElementId : keep.ViewId;
+            bool sourceChanged = keepId != SelectedSourceId;
+
+            SelectedSourceId = keepId;
             SelectRow(keep);
-            ReloadTargets();
+
+            if (sourceChanged || forceReloadTargets) ReloadTargets();
+        }
+
+        private static bool MatchesKeyword(SourceRow row, string keyword)
+        {
+            if (row == null || string.IsNullOrEmpty(row.ViewName)) return false;
+            return row.ViewName.IndexOf(keyword, StringComparison.OrdinalIgnoreCase) >= 0;
         }
 
         private void SelectRow(SourceRow row)

@@ -377,6 +377,79 @@ namespace MEPTools.FilterCopy.Services
                            " → 当前文档「" + newTpl.Name + "」，过滤器 " + applied + " 个。");
         }
 
+        // ==================== 2.5 只把过滤器写到指定视图 ====================
+
+        /// <summary>
+        /// 把某个视图样板（可来自其它文档 / 链接）的过滤器直接写到指定视图上：
+        /// 只搬 过滤器 + 可见性 + 图形替换，不创建样板、不绑样板、不动视图其它设置；
+        /// 目标视图原有过滤器保留，同名过滤器只更新设置（与「复制视图过滤器」的默认合并模式一致）。
+        /// 注意：返回值的 SuccessCount 是「成功写入的过滤器个数」，不是视图个数（这里只有一个目标视图）。
+        /// </summary>
+        public TransferResult CopyFiltersToView(ViewTemplateInfo info, View targetView)
+        {
+            var result = new TransferResult();
+            if (info == null || targetView == null || _targetDoc == null) return result;
+
+            Document srcDoc = info.SourceDocument;
+            View srcTpl = srcDoc == null ? null : srcDoc.GetElement(info.TemplateId) as View;
+            if (srcTpl == null || !srcTpl.IsTemplate)
+            {
+                result.FailCount = 1;
+                result.Log.Add("[过滤器复制失败] " + SafeName(info) + " — 源文档里找不到该样板（可能已被删除）。");
+                return result;
+            }
+
+            List<FilterSnap> snaps = ReadFilterSnaps(srcDoc, srcTpl);
+            if (snaps.Count == 0)
+            {
+                result.Log.Add("[无可复制] " + srcTpl.Name + " — 该样板里没有任何过滤器。");
+                return result;
+            }
+
+            Dictionary<string, ElementId> filterMap = CollectFilters(_targetDoc);
+            int applied = 0;
+
+            using (var tx = new Transaction(_targetDoc, "复制视图过滤器到当前视图"))
+            {
+                tx.Start();
+                bool committed = false;
+                try
+                {
+                    applied = ApplySnapsToView(srcDoc, _targetDoc, targetView, snaps, filterMap, result);
+                    result.SuccessCount = applied;
+
+                    result.Log.Add(applied > 0
+                        ? "[过滤器已复制] " + DocLabel(srcDoc) + " / " + srcTpl.Name +
+                          " → 视图「" + targetView.Name + "」，成功 " + applied + " / 共 " + snaps.Count + " 个过滤器。"
+                        : "[过滤器未写入] " + srcTpl.Name + " → 视图「" + targetView.Name +
+                          "」，" + snaps.Count + " 个过滤器全部未能写入。");
+
+                    tx.Commit();
+                    committed = true;
+                }
+                catch (Exception ex)
+                {
+                    result.Log.Add("[事务失败] 复制视图过滤器失败，已回滚 — " + ex.Message);
+                }
+                finally
+                {
+                    if (!committed)
+                    {
+                        try
+                        {
+                            if (tx.GetStatus() == TransactionStatus.Started) tx.RollBack();
+                        }
+                        catch (Exception)
+                        {
+                            // 忽略
+                        }
+                    }
+                }
+            }
+
+            return result;
+        }
+
         // ==================== 3. 过滤器对齐 ====================
 
         private static List<FilterSnap> ReadFilterSnaps(Document srcDoc, View srcTpl)
@@ -471,6 +544,72 @@ namespace MEPTools.FilterCopy.Services
             }
 
             return applied.Count;
+        }
+
+        /// <summary>
+        /// 把读出来的过滤器快照逐个写到目标视图，返回「成功写入的过滤器个数」。
+        /// 与 ApplyFilters 的区别只在返回值口径（那边返回目标视图过滤器总数），
+        /// 写盘步骤完全一致：先 AddFilter、再 SetFilterVisibility、最后 SetFilterOverrides。
+        /// 异常隔离到单个过滤器粒度。
+        /// </summary>
+        private static int ApplySnapsToView(Document srcDoc, Document dstDoc, View target,
+                                            List<FilterSnap> snaps,
+                                            Dictionary<string, ElementId> filterMap,
+                                            TransferResult result)
+        {
+            int ok = 0;
+
+            var existing = new HashSet<ElementId>();
+            try
+            {
+                foreach (ElementId id in target.GetFilters()) existing.Add(id);
+            }
+            catch (Exception)
+            {
+                // 读不到现有过滤器就当空集，AddFilter 时会兜底
+            }
+
+            foreach (FilterSnap snap in snaps)
+            {
+                try
+                {
+                    ElementId dstFilterId = filterMap.ContainsKey(snap.Name)
+                        ? filterMap[snap.Name]
+                        : FindFilterByName(dstDoc, snap.Name);
+
+                    // 目标文档没有同名过滤器 → 跨文档复制一个过来
+                    if (dstFilterId == ElementId.InvalidElementId)
+                        dstFilterId = CopyFilter(srcDoc, dstDoc, snap.Id);
+
+                    if (dstFilterId == ElementId.InvalidElementId)
+                    {
+                        result.Log.Add("[过滤器跳过] " + target.Name + " / " + snap.Name +
+                                       " — 当前文档里无法建立同名过滤器。");
+                        continue;
+                    }
+
+                    filterMap[snap.Name] = dstFilterId;
+
+                    if (!existing.Contains(dstFilterId))
+                    {
+                        target.AddFilter(dstFilterId);
+                        existing.Add(dstFilterId);
+                    }
+
+                    target.SetFilterVisibility(dstFilterId, snap.IsVisible);
+                    if (snap.Overrides != null)
+                        target.SetFilterOverrides(dstFilterId, new OverrideGraphicSettings(snap.Overrides));
+
+                    ok++;
+                }
+                catch (Exception ex)
+                {
+                    // 单个过滤器失败不影响其它过滤器
+                    result.Log.Add("[过滤器失败] " + target.Name + " / " + snap.Name + " — " + ex.Message);
+                }
+            }
+
+            return ok;
         }
 
         private static ElementId CopyFilter(Document srcDoc, Document dstDoc, ElementId srcFilterId)

@@ -1,6 +1,7 @@
 using System;
 using Autodesk.Revit.Attributes;
 using RevitDoc = Autodesk.Revit.DB.Document;
+using RevitElementId = Autodesk.Revit.DB.ElementId;
 using RevitElementSet = Autodesk.Revit.DB.ElementSet;
 using Autodesk.Revit.UI;
 using MEPTools.FilterCopy.Views;
@@ -13,6 +14,7 @@ namespace MEPTools.FilterCopy.Commands
     /// 流程：StartSession → ViewTemplateCopyForm（选源文档 + 勾样板 + 复制）
     ///      → EndSession + InfoCenterTip 气泡。
     /// 只搬样板本体与其过滤器设置，不动当前文档已有视图的任何绑定关系。
+    /// 窗体里另有「复制视图过滤器到当前视图」：只把选中样板的过滤器写到活动视图，不建样板。
     /// </summary>
     [Transaction(TransactionMode.Manual)]
     [Regeneration(RegenerationOption.Manual)]
@@ -38,16 +40,31 @@ namespace MEPTools.FilterCopy.Commands
             try
             {
                 int copiedCount;
+                int filterCount;
 
-                using (var form = new ViewTemplateCopyForm(doc))
+                // 活动视图 Id 先取出来：窗体里「复制视图过滤器到当前视图」用得上
+                RevitElementId activeViewId = uiDoc.ActiveView == null
+                    ? RevitElementId.InvalidElementId
+                    : uiDoc.ActiveView.Id;
+
+                using (var form = new ViewTemplateCopyForm(doc, activeViewId))
                 {
                     form.ShowDialog();
                     copiedCount = form.CopiedCount;
+                    filterCount = form.FilterAppliedCount;
                 }
 
                 if (copiedCount > 0)
                 {
                     summary = "已复制 " + copiedCount + " 个视图样板到当前文档。";
+                    InfoCenterTip.Show(summary);
+                    return Result.Succeeded;
+                }
+
+                // 只刷了过滤器、没搬样板：文档已被修改，也要按“已执行”返回
+                if (filterCount > 0)
+                {
+                    summary = "已把 " + filterCount + " 个视图过滤器复制到当前视图。";
                     InfoCenterTip.Show(summary);
                     return Result.Succeeded;
                 }

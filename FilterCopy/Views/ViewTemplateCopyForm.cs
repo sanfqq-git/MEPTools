@@ -6,6 +6,8 @@ using System.Linq;
 using MEPTools.FilterCopy.Models;
 using MEPTools.FilterCopy.Services;
 using RevitDoc = Autodesk.Revit.DB.Document;
+using RevitElementId = Autodesk.Revit.DB.ElementId;
+using RevitView = Autodesk.Revit.DB.View;
 using WinForms = System.Windows.Forms;
 
 namespace MEPTools.FilterCopy.Views
@@ -13,28 +15,37 @@ namespace MEPTools.FilterCopy.Views
     /// <summary>
     /// 「从其它文档复制视图样板」窗体（纯 WinForms、代码构建、零 XAML）：
     /// 下拉框选来源（已打开文档 / 当前文档里的 RVT 链接）→ 列出该来源所有视图样板
-    /// → 勾选 → 复制到当前文档。链接未载入时只提示，不读样板。
+    /// → 勾选 → 复制到当前文档；也可以只把选中行的过滤器写到当前视图。
+    /// 链接未载入时只提示，不读样板。
     /// </summary>
     internal class ViewTemplateCopyForm : WinForms.Form
     {
         private const string HintDefault = "来源可以是已打开的文档，也可以是当前文档里的 RVT 链接（链接需已载入）；只搬样板本体 + 过滤器，不改现有视图绑定";
 
         private readonly ViewTemplateCopyService _service;
+        private readonly RevitDoc _targetDoc;
         private readonly BindingList<ViewTemplateInfo> _binding = new BindingList<ViewTemplateInfo>();
+        private readonly RevitElementId _activeViewId;
 
         private WinForms.ComboBox _cmbDoc;
         private WinForms.DataGridView _grid;
         private WinForms.Label _lblCount;
         private WinForms.Label _lblHint;
         private WinForms.Button _btnCopy;
+        private WinForms.Button _btnFilterToView;
         private List<ViewTemplateInfo> _items;
 
         /// <summary>本次已成功复制的样板数量（供调用方提示）。</summary>
         public int CopiedCount { get; private set; }
 
-        public ViewTemplateCopyForm(RevitDoc targetDoc)
+        /// <summary>本次已写到当前视图的过滤器个数（供调用方提示）。</summary>
+        public int FilterAppliedCount { get; private set; }
+
+        public ViewTemplateCopyForm(RevitDoc targetDoc, RevitElementId activeViewId)
         {
+            _targetDoc = targetDoc;
             _service = new ViewTemplateCopyService(targetDoc);
+            _activeViewId = activeViewId;
 
             Text = "从其它文档复制视图样板";
             StartPosition = WinForms.FormStartPosition.CenterParent;
@@ -188,16 +199,19 @@ namespace MEPTools.FilterCopy.Views
             var btnAll = new WinForms.Button { Text = "全选", Width = 70, Height = 30, Margin = new WinForms.Padding(0, 0, 6, 0) };
             var btnNone = new WinForms.Button { Text = "全不选", Width = 70, Height = 30, Margin = new WinForms.Padding(0, 0, 6, 0) };
             _btnCopy = new WinForms.Button { Text = "复制到当前文档", Width = 130, Height = 30, Margin = new WinForms.Padding(0, 0, 6, 0) };
+            _btnFilterToView = new WinForms.Button { Text = "复制视图过滤器到当前视图", Width = 190, Height = 30, Margin = new WinForms.Padding(0, 0, 6, 0) };
             var btnClose = new WinForms.Button { Text = "关闭", Width = 80, Height = 30, Margin = new WinForms.Padding(0) };
 
             btnAll.Click += (s, e) => SetSelection(true);
             btnNone.Click += (s, e) => SetSelection(false);
             _btnCopy.Click += BtnCopy_Click;
+            _btnFilterToView.Click += BtnFilterToView_Click;
             btnClose.Click += (s, e) => { DialogResult = WinForms.DialogResult.Cancel; Close(); };
 
             buttons.Controls.Add(btnAll);
             buttons.Controls.Add(btnNone);
             buttons.Controls.Add(_btnCopy);
+            buttons.Controls.Add(_btnFilterToView);
             buttons.Controls.Add(btnClose);
             footer.Controls.Add(buttons, 1, 0);
             root.Controls.Add(footer, 0, 3);
@@ -366,6 +380,122 @@ namespace MEPTools.FilterCopy.Views
             {
                 Cursor = previous;
             }
+        }
+
+        // ==================== 只复制过滤器到当前视图 ====================
+
+        /// <summary>
+        /// 把左栏「当前选中行」那个样板的过滤器，直接写到当前视图上。
+        /// 不走勾选框：这是一个单来源、单目标的操作，勾选语义（批量搬样板）和它不一样。
+        /// 成功后窗口不关，方便连续给多个视图刷同一套过滤器。
+        /// </summary>
+        private void BtnFilterToView_Click(object sender, EventArgs e)
+        {
+            _grid.EndEdit();
+
+            ViewTemplateInfo row = _grid.CurrentRow == null
+                ? null
+                : _grid.CurrentRow.DataBoundItem as ViewTemplateInfo;
+
+            if (row == null)
+            {
+                WinForms.MessageBox.Show(this,
+                    "请先在列表里点选一个视图样板（选中行即可，不用勾选）。",
+                    Text, WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Warning);
+                return;
+            }
+
+            string blockReason;
+            RevitView activeView = ResolveActiveView(out blockReason);
+            if (activeView == null)
+            {
+                WinForms.MessageBox.Show(this, blockReason, Text,
+                    WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Warning);
+                return;
+            }
+
+            // 来源就是目标本身：没必要写，也不该写
+            if (row.SourceDocument != null && row.TemplateId == activeView.Id)
+            {
+                WinForms.MessageBox.Show(this, "选中的样板就是当前视图本身，无需复制到自身。",
+                    Text, WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Warning);
+                return;
+            }
+
+            WinForms.Cursor previous = Cursor;
+            Cursor = WinForms.Cursors.WaitCursor;
+            try
+            {
+                TransferResult result = _service.CopyFiltersToView(row, activeView);
+                FilterAppliedCount += result.SuccessCount;
+
+                MEPTools.Shared.MEPLogger.Instance.AppendLine(
+                    "复制视图过滤器到当前视图：样板「" + (row.TemplateName ?? "?") + "」→「" + activeView.Name +
+                    "」，成功 " + result.SuccessCount + " 个过滤器。");
+                foreach (string line in result.Log)
+                    MEPTools.Shared.MEPLogger.Instance.AppendLine("  " + line);
+
+                string detail = result.Log.Count == 0
+                    ? string.Empty
+                    : Environment.NewLine + string.Join(Environment.NewLine, result.Log.Take(12).ToArray());
+
+                string head = result.SuccessCount > 0
+                    ? "已把 " + result.SuccessCount + " 个过滤器复制到当前视图「" + activeView.Name + "」。"
+                    : "没有过滤器写入当前视图「" + activeView.Name + "」。";
+
+                WinForms.MessageBox.Show(this, head + detail, Text, WinForms.MessageBoxButtons.OK,
+                    result.SuccessCount > 0 ? WinForms.MessageBoxIcon.Information : WinForms.MessageBoxIcon.Warning);
+            }
+            catch (Exception ex)
+            {
+                WinForms.MessageBox.Show(this, "复制视图过滤器失败：" + ex.Message, Text,
+                    WinForms.MessageBoxButtons.OK, WinForms.MessageBoxIcon.Error);
+            }
+            finally
+            {
+                Cursor = previous;
+            }
+        }
+
+        /// <summary>
+        /// 取当前活动视图并做写入前校验。只拦「一定写不进 / 写了也没效果」的情况：
+        /// 视图不存在、绑了样板（过滤器由样板控制）、视图类型不支持过滤器。
+        /// 视图样板本身允许当目标（样板就是靠 AddFilter 建过滤器的）。
+        /// </summary>
+        private RevitView ResolveActiveView(out string blockReason)
+        {
+            blockReason = null;
+
+            RevitView view = null;
+            if (_activeViewId != null && _activeViewId != RevitElementId.InvalidElementId)
+                view = _targetDoc.GetElement(_activeViewId) as RevitView;
+
+            if (view == null)
+            {
+                blockReason = "取不到当前活动视图，请先激活一个平面 / 剖面 / 立面 / 三维视图再试。";
+                return null;
+            }
+
+            if (!view.IsTemplate && view.ViewTemplateId != RevitElementId.InvalidElementId)
+            {
+                string templateName = "?";
+                RevitView template = _targetDoc.GetElement(view.ViewTemplateId) as RevitView;
+                if (template != null) templateName = template.Name;
+
+                blockReason = "当前视图「" + view.Name + "」已绑定视图样板「" + templateName + "」，" +
+                              "过滤器由样板控制，写进视图也不会生效。\n" +
+                              "请先把当前视图的样板设为「〈无〉」，或者直接改那个样板。";
+                return null;
+            }
+
+            if (!view.IsTemplate && !ViewFilterSupport.IsSupported(view))
+            {
+                blockReason = "当前视图「" + view.Name + "」的类型（" + view.ViewType + "）不支持过滤器，\n" +
+                              "请换一个平面 / 天花板平面 / 立面 / 剖面 / 三维视图。";
+                return null;
+            }
+
+            return view;
         }
     }
 }
