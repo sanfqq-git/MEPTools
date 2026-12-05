@@ -84,6 +84,10 @@ namespace MEPTools.MEPGroupTag
             logger.StartSession("立管 TAG 清单排版（MEP）");
             var createdTagIds = new List<ElementId>();
 
+            // 分段计时（只写日志，不参与任何判定）：卡在哪一段，读这一块就够
+            var swAll = Stopwatch.StartNew();
+            long msCollected = 0, msRisers = 0, msSymbols = 0, msSorted = 0, msCommitted = 0;
+
             try
             {
                 ViewPlan viewPlan = activeView as ViewPlan;
@@ -100,6 +104,7 @@ namespace MEPTools.MEPGroupTag
 
                 // ---------- 1. 取 MEP 元素 ----------
                 List<RawMep> rawMeps = CollectMepElements(uiDoc, logger);
+                msCollected = swAll.ElapsedMilliseconds;
                 if (rawMeps.Count == 0)
                 {
                     logger.EndSession("没有选中任何 MEP 元素，退出");
@@ -137,6 +142,7 @@ namespace MEPTools.MEPGroupTag
 
                 // ---------- 3. 同类别 + 同 XY 聚类（分段合并） ----------
                 List<RiserItem> risers = BuildRisers(verticalMeps, xyTol, logger);
+                msRisers = swAll.ElapsedMilliseconds;
                 if (risers.Count == 0)
                 {
                     logger.EndSession("没有识别到立管，退出");
@@ -168,6 +174,7 @@ namespace MEPTools.MEPGroupTag
                     InfoCenterTip.Show("当前模型里没有可用的 MEP Tag 族（风管标记 / 管道标记 / 电缆桥架标记）。请在「立管TAG设置」里指定族，或往模型里载入对应的 Tag。");
                     return Result.Cancelled;
                 }
+                msSymbols = swAll.ElapsedMilliseconds;
 
                 // ---------- 5. 排序：先按 X 分列（列容差 = 立管判定容差），列内从上到下 ----------
                 XYZ viewRight = activeView.RightDirection;
@@ -178,6 +185,7 @@ namespace MEPTools.MEPGroupTag
                 // 方向行靠它自动二选一，保证图上只出现一条方向行
                 int columnCount = CountColumns(risers, xyTol);
                 bool multiColumn = columnCount >= 2;
+                msSorted = swAll.ElapsedMilliseconds;
                 logger.AppendLine(
                     $"  清单形态：{columnCount} 列 → {(multiColumn ? "多列（从左到右）" : "单列（从上到下）")}，" +
                     $"方向行只出「{(multiColumn ? "多列" : "单列")}」那一条");
@@ -196,7 +204,7 @@ namespace MEPTools.MEPGroupTag
                     $"  合计：输入 MEP {rawMeps.Count} 个，非立管 {nonVerticalCount} 个，合并后立管 {risers.Count} 根" +
                     $"（{string.Join(" / ", CategoryPriority.Select(c => CategoryLabel(c) + " " + risers.Count(r => r.TagCategory == c))) }）");
 
-                // ---------- 6. 点起点 ----------
+                // ---------- 6. 起点：一次普通拾取 ----------
                 XYZ basePickPt;
                 try
                 {
@@ -210,6 +218,7 @@ namespace MEPTools.MEPGroupTag
 
                 double tagPlaneZ = viewPlan.GenLevel != null ? viewPlan.GenLevel.Elevation : basePickPt.Z;
                 basePickPt = new XYZ(basePickPt.X, basePickPt.Y, tagPlaneZ);
+                logger.AppendLine("  起点来源 = 用户拾取");
 
                 // 剖切高度：立管在平面里被剖切的标高，引线端点要落在这里
                 double cutZ = GetCutPlaneZ(doc, viewPlan, tagPlaneZ);
@@ -313,11 +322,23 @@ namespace MEPTools.MEPGroupTag
                     sw.Stop();
                     elapsedMs = sw.ElapsedMilliseconds;
                     t.Commit();
+                    msCommitted = swAll.ElapsedMilliseconds;
                 }
 
                 // 事务提交后再处理选中与提示（与平面 TAG 一致，避免事务未关时改选择集）
                 if (cfg.SelectCreatedTags && createdTagIds.Count > 0)
                     uiDoc.Selection.SetElementIds(createdTagIds);
+
+                logger.AppendLine("");
+                logger.AppendLine("========== 计时（排查卡顿用） ==========");
+                logger.AppendLine($"  总耗时        = {swAll.ElapsedMilliseconds} ms（含拾取与弹窗等待）");
+                logger.AppendLine($"    取元素      = {msCollected} ms");
+                logger.AppendLine($"    判定+聚类   = {msRisers - msCollected} ms（输入 {rawMeps.Count} 个，立管 {risers.Count} 根）");
+                logger.AppendLine($"    族解析      = {msSymbols - msRisers} ms（含族类型收集）");
+                logger.AppendLine($"    排序        = {msSorted - msSymbols} ms");
+                logger.AppendLine($"    建 Tag 段   = {msCommitted - msSorted} ms（主要 = IndependentTag.Create）");
+                logger.AppendLine($"    提交事务    = {swAll.ElapsedMilliseconds - msCommitted} ms");
+                logger.AppendLine("======================================");
 
                 logger.AppendLine("");
                 logger.AppendLine($"========== 完成：立管 {risers.Count} 根，生成 Tag {createdCount} 个，失败 {failedCount} 个，耗时 {elapsedMs} ms ==========");
@@ -762,21 +783,39 @@ namespace MEPTools.MEPGroupTag
         private static Dictionary<string, FamilySymbol> CollectTagSymbols(Document doc)
         {
             var dict = new Dictionary<string, FamilySymbol>();
+            var sw = Stopwatch.StartNew();
 
-            foreach (BuiltInCategory cat in CategoryPriority)
+            // 一次全文档枚举：原来按 DUCT / PIPE / TRAY 各扫一遍，大模型里等于把元素表重走三次。
+            // 按 Id 升序枚举，保证「文档内首个同类族」这个兜底结论每次运行都一致。
+            var symbols = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .OrderBy(s => s.Id.IntegerValue);
+
+            foreach (FamilySymbol sym in symbols)
             {
-                var syms = new FilteredElementCollector(doc)
-                    .OfCategory(cat)
-                    .OfClass(typeof(FamilySymbol))
-                    .Cast<FamilySymbol>();
+                if (sym.Category == null) continue;
+                if (ToPriorityTagCategory(sym.Category.Id) == BuiltInCategory.INVALID) continue;
 
-                foreach (FamilySymbol sym in syms)
-                {
-                    string key = $"{sym.Family.Name}: {sym.Name}";
-                    if (!dict.ContainsKey(key)) dict.Add(key, sym);
-                }
+                string key = sym.Family.Name + ": " + sym.Name;
+                if (!dict.ContainsKey(key)) dict.Add(key, sym);
             }
+
+            sw.Stop();
+            MEPLogger.Instance.AppendLine($"  [计时] Tag 族类型收集 = {sw.ElapsedMilliseconds} ms（{dict.Count} 个，单次枚举）");
             return dict;
+        }
+
+        /// <summary>只认三类 Tag 类别（其余族类型在收集阶段直接跳过，省掉建字典开销）</summary>
+        private static BuiltInCategory ToPriorityTagCategory(ElementId catId)
+        {
+            if (catId == null) return BuiltInCategory.INVALID;
+
+            int id = catId.IntegerValue;
+            if (id == (int)BuiltInCategory.OST_DuctTags) return BuiltInCategory.OST_DuctTags;
+            if (id == (int)BuiltInCategory.OST_PipeTags) return BuiltInCategory.OST_PipeTags;
+            if (id == (int)BuiltInCategory.OST_CableTrayTags) return BuiltInCategory.OST_CableTrayTags;
+            return BuiltInCategory.INVALID;
         }
 
         /// <summary>平面 TAG 里该类别的「主行族」配置值（PIPE 与 DUCT / TRAY 同口径）</summary>

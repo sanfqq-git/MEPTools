@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.Drawing;
 using System.IO;
 using System.Linq;
+using System.Runtime.InteropServices;
 using System.Windows.Forms;
 using Autodesk.Revit.DB;
 using Autodesk.Revit.UI;
@@ -139,6 +140,36 @@ namespace MEPTools.MEPGroupTag
         /// <summary>总开关：默认开启；置 false 可一键退回旧的「不限链接」行为</summary>
         public const string ConfigKey = "TagGroup.LinkFilter";
 
+        [DllImport("user32.dll")]
+        private static extern bool SetForegroundWindow(IntPtr hWnd);
+
+        /// <summary>把窗口句柄包成 IWin32Window，给模态窗体当 Owner 用</summary>
+        private sealed class OwnerWindow : IWin32Window
+        {
+            private readonly IntPtr _handle;
+            public OwnerWindow(IntPtr handle) { _handle = handle; }
+            public IntPtr Handle { get { return _handle; } }
+        }
+
+        /// <summary>
+        /// 以 Revit 主窗口为 Owner 显示链接选择窗体，关闭后把前台交还主窗口。
+        /// 不指定 Owner 时窗体不属于主窗口，关闭后主窗口拿不回激活状态，
+        /// 紧接着进入的拾取会话（PickPoint / PickObject）会一直等激活，表现为卡十几到几十秒。
+        /// </summary>
+        private static DialogResult ShowDialogOwned(UIDocument uiDoc, Form dlg)
+        {
+            IntPtr main = IntPtr.Zero;
+            try { if (uiDoc != null && uiDoc.Application != null) main = uiDoc.Application.MainWindowHandle; }
+            catch { main = IntPtr.Zero; }
+
+            DialogResult dr = main != IntPtr.Zero ? dlg.ShowDialog(new OwnerWindow(main)) : dlg.ShowDialog();
+
+            // 关闭后立刻把前台还给 Revit，别让下一次拾取再去等激活
+            try { if (main != IntPtr.Zero) SetForegroundWindow(main); } catch { }
+
+            return dr;
+        }
+
         /// <summary>判定本次是否启用链接门禁；返回 Cancel 时调用方必须直接退出</summary>
         public static LinkGateResult Resolve(UIDocument uiDoc, string commandLabel)
         {
@@ -193,7 +224,7 @@ namespace MEPTools.MEPGroupTag
 
                 using (var dlg = new LinkPickerForm(candidates, unloadedVisible, commandLabel))
                 {
-                    DialogResult dr = dlg.ShowDialog();
+                    DialogResult dr = ShowDialogOwned(uiDoc, dlg);
                     if (dr != DialogResult.OK)
                     {
                         MEPLogger.Instance.AppendLine("  → 用户在链接列表里取消，命令结束，未做任何修改。");
@@ -362,7 +393,7 @@ namespace MEPTools.MEPGroupTag
 
                 using (var dlg = new LinkPickerForm(candidates, unloadedVisible, commandLabel))
                 {
-                    DialogResult dr = dlg.ShowDialog();
+                    DialogResult dr = ShowDialogOwned(uiDoc, dlg);
                     if (dr != DialogResult.OK)
                     {
                         MEPLogger.Instance.AppendLine("  → 用户在链接列表里取消，命令结束，未做任何修改。");

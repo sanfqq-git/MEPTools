@@ -99,18 +99,19 @@ namespace MEPTools.MEPGroupTag
                 BuiltInCategory.OST_PipeTags,
                 BuiltInCategory.OST_CableTrayTags
             };
-            foreach (BuiltInCategory bic in tagCats)
-            {
-                var syms = new FilteredElementCollector(doc)
-                    .OfCategory(bic)
-                    .OfClass(typeof(FamilySymbol))
-                    .Cast<FamilySymbol>();
+            // 一次全文档枚举：原来按三个 Tag 类别各扫一遍，大模型里等于把元素表重走三次。
+            // 按 Id 升序，保证「文档内首个同类族」这个兜底结论每次运行都一致。
+            var tagCategoryIds = new HashSet<int>(tagCats.Select(c => (int)c));
+            var tagSymbols = new FilteredElementCollector(doc)
+                .OfClass(typeof(FamilySymbol))
+                .Cast<FamilySymbol>()
+                .Where(s => s.Category != null && tagCategoryIds.Contains(s.Category.Id.IntegerValue))
+                .OrderBy(s => s.Id.IntegerValue);
 
-                foreach (FamilySymbol sym in syms)
-                {
-                    string key = $"{sym.Family.Name}: {sym.Name}";
-                    if (!allTagSymbols.ContainsKey(key)) allTagSymbols.Add(key, sym);
-                }
+            foreach (FamilySymbol sym in tagSymbols)
+            {
+                string key = sym.Family.Name + ": " + sym.Name;
+                if (!allTagSymbols.ContainsKey(key)) allTagSymbols.Add(key, sym);
             }
 
             // 主行 Tag 族：优先取配置（TagGroup.MainDuctTag / MainPipeTag / MainTrayTag），配置留空才回退到视图内 Tag 类型
@@ -120,6 +121,7 @@ namespace MEPTools.MEPGroupTag
             swPrep.Stop();
             MEPLogger.Instance.AppendLine($"  [计时] 族类型收集 + 主行族解析 = {swPrep.ElapsedMilliseconds} ms（共 {allTagSymbols.Count} 个 Tag 族类型）");
 
+            // 起点：一次普通拾取，拾取前后不碰视图、不额外开事务
             XYZ basePickPt;
             try
             {
@@ -129,6 +131,8 @@ namespace MEPTools.MEPGroupTag
 
             if (activeView is ViewPlan viewPlan && viewPlan.GenLevel != null)
                 basePickPt = new XYZ(basePickPt.X, basePickPt.Y, viewPlan.GenLevel.Elevation);
+
+            MEPLogger.Instance.AppendLine("  起点来源 = 用户拾取");
 
             MEPLogger.Instance.AppendLine("");
             MEPLogger.Instance.AppendLine("========== 全局参数 ==========");
@@ -882,30 +886,50 @@ namespace MEPTools.MEPGroupTag
 
         private static List<DebugMepGroup> GroupByBottomElevation(List<ElemInfo> infos, double configToleranceMM)
         {
-            double minSizeMM = infos.Select(d => GetElementSize(d.Elem)).Where(s => s > 1e-9)
+            // 每个元素只读一次标高、一次尺寸：原来标高在排序里读一遍、分组里再读一遍，尺寸还单独跑一遍 LINQ，
+            // 等于每个元素 3 次参数读取。缓存后分组结果与原来完全一致。
+            var cached = new List<ElevSizeCache>(infos.Count);
+            foreach (var info in infos)
+            {
+                cached.Add(new ElevSizeCache
+                {
+                    Info = info,
+                    Elev = GetBottomElevationInternal(info.Elem) ?? 0,
+                    SizeInternal = GetElementSize(info.Elem)
+                });
+            }
+
+            double minSizeMM = cached.Select(c => c.SizeInternal).Where(s => s > 1e-9)
                 .Select(s => UnitUtils.ConvertFromInternalUnits(s, UnitTypeId.Millimeters))
                 .DefaultIfEmpty(configToleranceMM).Min();
 
             double toleranceMM = Math.Min(configToleranceMM, minSizeMM);
             double toleranceInternal = UnitUtils.ConvertToInternalUnits(toleranceMM, UnitTypeId.Millimeters);
 
-            var sorted = infos.OrderBy(d => GetBottomElevationInternal(d.Elem) ?? 0).ToList();
+            var sorted = cached.OrderBy(c => c.Elev).ToList();
             List<DebugMepGroup> groups = new List<DebugMepGroup>();
             DebugMepGroup current = null;
             double currentBaseElev = 0;
 
             foreach (var item in sorted)
             {
-                double elev = GetBottomElevationInternal(item.Elem) ?? 0;
-                if (current == null || (elev - currentBaseElev) > toleranceInternal)
+                if (current == null || (item.Elev - currentBaseElev) > toleranceInternal)
                 {
-                    current = new DebugMepGroup { BaseElevation = elev };
+                    current = new DebugMepGroup { BaseElevation = item.Elev };
                     groups.Add(current);
-                    currentBaseElev = elev;
+                    currentBaseElev = item.Elev;
                 }
-                current.Elements.Add(item);
+                current.Elements.Add(item.Info);
             }
             return groups;
+        }
+
+        /// <summary>分组用的每元素缓存（标高 + 尺寸只读一次）</summary>
+        private sealed class ElevSizeCache
+        {
+            public ElemInfo Info;
+            public double Elev;          // 底部标高（内部单位）
+            public double SizeInternal;  // 截面尺寸（内部单位，取不到为 0）
         }
     }
 
